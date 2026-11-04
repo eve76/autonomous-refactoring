@@ -46,6 +46,15 @@ class AnalystSession:
     candidate_leads: list[LocalLead] = field(default_factory=list)
     dispatch: int = 0
     aborted: bool = False
+    dispatch_id: int = 0
+
+    def prepare_dispatch(self) -> None:
+        """Reset the prior run before the coordinator publishes a Future."""
+        self.started_at = None
+        self.process = None
+        self.log_path = None
+        self.aborted = False
+        self.dispatch_id += 1
 
     def run(
         self,
@@ -53,13 +62,16 @@ class AnalystSession:
         metric_breakdown: str = "",
         candidate_leads: Optional[list[LocalLead]] = None,
     ) -> None:
-        self.aborted = False
+        if self.aborted:
+            return
         self.focus_metrics = focus_metrics
         self.metric_breakdown = metric_breakdown
         self.candidate_leads = list(candidate_leads or [])
         # Reset to the accepted (integration-branch) code so the analyst
         # never sees a half-merged or in-progress programmer state.
         reset_worktree(self.worktree, self.cfg.integration_branch)
+        if self.aborted:
+            return
         self._start()
         self._wait_and_collect()
 
@@ -107,6 +119,9 @@ class AnalystSession:
             env=agent_subprocess_environment(self.cfg),
         )
         self.started_at = time.time()
+        # A stop can arrive while spawn_claude_agent is launching the process.
+        if self.aborted:
+            self.process.kill()
 
     def _wait_and_collect(self) -> None:
         if self.process is None:
@@ -129,27 +144,34 @@ class AnalystSession:
                     "returncode": returncode,
                     "review_completed": False,
                     "subscription_quota_exhausted": True,
+                    "dispatch_id": self.dispatch_id,
                 },
             ))
             return
         issues = self._parse_issues_from_log()
+        review_completed = bool(
+            returncode == 0
+            and self.log_path
+            and has_successful_terminal_result(self.log_path)
+        )
         self.queue.put(mq.Message(
             sender=self.analyst_id,
             kind=mq.ADD_ISSUES,
-            payload={"issues": issues},
+            payload={
+                "issues": issues,
+                "review_completed": review_completed,
+                "dispatch_id": self.dispatch_id,
+            },
         ))
-        # Analysts are never killed by the coordination layer, so any
-        # non-zero exit is a crash of the CLI (counted for §5.4).
+        # Aborted sessions returned above; a non-zero exit here is a CLI crash.
         self.queue.put(mq.Message(
             sender=self.analyst_id,
             kind=mq.ANALYST_FINISHED,
             payload={
                 "analyst_id": self.analyst_id,
                 "returncode": returncode,
-                "review_completed": bool(
-                    self.log_path
-                    and has_successful_terminal_result(self.log_path)
-                ),
+                "review_completed": review_completed,
+                "dispatch_id": self.dispatch_id,
             },
         ))
 

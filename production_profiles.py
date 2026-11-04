@@ -12,7 +12,7 @@ import sys
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-WORKSPACE_ROOT = PROJECT_ROOT.parent.parent
+WORKSPACE_ROOT = PROJECT_ROOT / "repos"
 PROFILE_NAMES = ("ferretdb", "mongodb-query")
 
 
@@ -38,6 +38,8 @@ class ProductionProfile:
     build_timeout_sec: int
     test_timeout_sec: int
     gate_timeout_sec: int
+    # MongoDB's build/test/benchmark gate is intentionally serialized to keep
+    # concurrent Bazel servers and benchmark binaries below host memory.
     serialize_merge_gate: bool
     lizard_binary: str
     gocognit_binary: str
@@ -62,7 +64,7 @@ def get_production_profile(name: str) -> ProductionProfile:
         return ProductionProfile(
             name=name,
             baseline_ref="39afbdcafe3f00fc029e0e2b704640970bed8b4b",
-            repo_root=(WORKSPACE_ROOT / "ferret-dev" / "FerretDB").resolve(),
+            repo_root=(WORKSPACE_ROOT / "FerretDB").resolve(),
             work_root=(PROJECT_ROOT / "production_runs" / name).resolve(),
             target_subdir=".",
             language="go",
@@ -72,7 +74,9 @@ def get_production_profile(name: str) -> ProductionProfile:
             prewarm_build_cache=False,
             build_timeout_sec=45 * 60,
             test_timeout_sec=45 * 60,
-            gate_timeout_sec=2 * 60 * 60,
+            # 45m build + 45m correctness + 60m dynamic benchmark +
+            # Config's five-minute static-analysis margin.
+            gate_timeout_sec=3 * 60 * 60,
             serialize_merge_gate=False,
             lizard_binary=project_tool("lizard"),
             gocognit_binary=project_tool("gocognit"),
@@ -95,7 +99,7 @@ def get_production_profile(name: str) -> ProductionProfile:
     return ProductionProfile(
         name=name,
         baseline_ref="fbb28cf8c44023d334a646fe496fb95d355dc6f0",
-        repo_root=(WORKSPACE_ROOT / "dev" / "mongo").resolve(),
+        repo_root=(WORKSPACE_ROOT / "mongo").resolve(),
         work_root=(PROJECT_ROOT / "production_runs" / name).resolve(),
         target_subdir="src/mongo/db/query",
         language="cpp",
@@ -110,7 +114,8 @@ def get_production_profile(name: str) -> ProductionProfile:
         prewarm_build_cache=True,
         build_timeout_sec=2 * 60 * 60,
         test_timeout_sec=4 * 60 * 60,
-        gate_timeout_sec=7 * 60 * 60,
+        # 2h build + 4h correctness + 60m dynamic benchmark + static margin.
+        gate_timeout_sec=7 * 60 * 60 + 15 * 60,
         serialize_merge_gate=True,
         lizard_binary=project_tool("lizard"),
         gocognit_binary=project_tool("gocognit"),

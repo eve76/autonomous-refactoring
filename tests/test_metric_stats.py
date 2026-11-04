@@ -371,8 +371,6 @@ def main() -> int:
         check("Go dupl settings written",
               payload["dupl_binary"] == "/opt/tools/dupl"
               and payload["dupl_threshold_tokens"] == 123)
-        check("custom profile leaves gate serialization disabled",
-              payload["gate_serialization_lock"] == "")
         check("gate config is outside the target worktree",
               not gate_cfg.is_relative_to(wt), str(gate_cfg))
         task_prompt = session._build_task_prompt([{
@@ -385,7 +383,7 @@ def main() -> int:
               str(gate_cfg) in task_prompt
               and "--issue-id <ISSUE-ID>" in task_prompt)
         check("headless agent explicitly allows Bash and starts clean",
-              "--safe-mode" in cfg.agent_cli_extra_args
+              "--bare" in cfg.agent_cli_extra_args
               and "Bash" in " ".join(cfg.agent_cli_extra_args)
               and "--no-session-persistence" in cfg.agent_cli_extra_args)
 

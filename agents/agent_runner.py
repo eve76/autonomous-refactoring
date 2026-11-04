@@ -70,13 +70,6 @@ class ClaudeCliRun:
         value = self.terminal.get("structured_output")
         if isinstance(value, dict):
             return value
-
-        # Claude Code validates --json-schema through its internal
-        # StructuredOutput tool.  Preserve the model's first typed decision
-        # even when the CLI rejects only its schema envelope (for example, an
-        # otherwise valid decision with an extra top-level property).  The
-        # orchestrator parser is intentionally tolerant in the same way as
-        # the DeepSeek API path.
         for event in reversed(self.events):
             if event.get("type") != "assistant":
                 continue
@@ -118,9 +111,7 @@ def run_claude_once(
         "--output-format", "stream-json",
         "--verbose",
         "--max-turns", "1",
-        "--json-schema", json.dumps(
-            json_schema, sort_keys=True, separators=(",", ":"),
-        ),
+        "--json-schema", json.dumps(json_schema, sort_keys=True, separators=(",", ":")),
         "--model", model,
     ]
     if extra_args:

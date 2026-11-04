@@ -7,9 +7,10 @@ Paper contract:
     unconditionally, WITHOUT asking;
   - only the hard timeout increments the stagnation counter.
 """
-import json, os, subprocess, sys, tempfile, time
+import json, multiprocessing, os, sys, tempfile, time
+from dataclasses import dataclass
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 
 os.environ.setdefault("ANTHROPIC_API_KEY", "dummy-for-construction")
 EXP = Path(__file__).resolve().parent.parent
@@ -38,6 +39,42 @@ class FakeSession:
     def gate_runtime_sec(self): return self._gate_runtime
     def tail_log(self, max_chars=4000): return "…looping on the same edit…"
     def kill(self): self.killed = True
+
+
+@dataclass
+class _HeldGateResult:
+    success: bool = True
+
+
+_LOCK_ENTERED = None
+_LOCK_RELEASE = None
+
+
+class _HoldingGate:
+    """Small gate stand-in: reaching run() proves the outer flock was won."""
+    def __init__(self, **_kwargs):
+        pass
+
+    def run(self):
+        _LOCK_ENTERED.put(os.getpid())
+        if not _LOCK_RELEASE.wait(10):
+            raise RuntimeError("test did not release serialized gate")
+        return _HeldGateResult()
+
+
+def _run_locked_gate_cli(config_path, entered, release):
+    """Fork target that patches only the expensive gate body, not its CLI lock."""
+    global _LOCK_ENTERED, _LOCK_RELEASE
+    _LOCK_ENTERED, _LOCK_RELEASE = entered, release
+    import merge_gate.cli as gate_cli
+    import merge_gate.gate as gate_module
+    gate_module.MergeGate = _HoldingGate
+    old_argv = sys.argv
+    try:
+        sys.argv = ["gate-cli", "--config", str(config_path), "--issue-id", "ISSUE-LOCK"]
+        gate_cli.main()
+    finally:
+        sys.argv = old_argv
 
 class FakeOrch:
     def __init__(self, decision): self.decision, self.calls = decision, 0
@@ -129,9 +166,10 @@ with tempfile.TemporaryDirectory() as td:
 
     s = {"PROG_1": FakeSession(
         1900, ["ISSUE-0001"], gate_active=True,
-        gate_runtime=3 * 60 * 60 + 1,
+        gate_runtime=0,
     )}
     c, _ = make_coord(td, s, StuckDecision())
+    s["PROG_1"]._gate_runtime = c.cfg.gate_timeout_sec + 1
     c._check_stuck_agents()
     check("overall gate safety timeout still terminates",
           s["PROG_1"].killed is True)
@@ -262,59 +300,72 @@ with tempfile.TemporaryDirectory() as td:
           1495 <= session.runtime_sec() <= 1505,
           f"runtime={session.runtime_sec():.1f}")
 
-    now = time.time()
+    print("\n[12] queued serial gates do not consume the active gate deadline")
     (cfg.gate_status_dir / "PROG_1.json").write_text(json.dumps({
-        "active": True,
-        "pid": os.getpid(),
-        "started_at": now - 400,
-        "accumulated_sec": 500,
+        "active": True, "pid": os.getpid(), "started_at": time.time() - 700,
+        "running_started_at": None, "accumulated_sec": 0,
         "phase": "waiting_for_serial_gate",
     }))
-    check("waiting for the serial gate is active but has no gate runtime",
-          session.gate_active() and session.gate_runtime_sec() == 0.0)
-    check("serial-gate wait does not consume model runtime",
-          1095 <= session.runtime_sec() <= 1105,
-          f"runtime={session.runtime_sec():.1f}")
-
+    check("queued gate has zero active validation runtime",
+          session.gate_runtime_sec() == 0.0)
+    check("queued gate wait is excluded from programmer runtime",
+          1295 <= session.runtime_sec() <= 1305)
     (cfg.gate_status_dir / "PROG_1.json").write_text(json.dumps({
-        "active": True,
-        "pid": os.getpid(),
-        "started_at": now - 400,
-        "running_started_at": now - 50,
-        "accumulated_sec": 500,
+        "active": True, "pid": os.getpid(), "started_at": time.time() - 700,
+        "running_started_at": time.time() - 100, "accumulated_sec": 0,
         "phase": "running",
     }))
-    check("gate timeout starts only after the serial lock is acquired",
-          45 <= session.gate_runtime_sec() <= 55,
-          f"gate_runtime={session.gate_runtime_sec():.1f}")
+    check("running serial gate uses its post-lock start time",
+          95 <= session.gate_runtime_sec() <= 105)
+    (cfg.gate_status_dir / "PROG_1.json").write_text(json.dumps({
+        "active": False, "pid": os.getpid(), "accumulated_sec": 700,
+    }))
+    session.reset_timeout_clock()
+    check("successful merge resets the programmer work budget",
+          session.runtime_sec() < 2)
 
-    from merge_gate.cli import _acquire_gate_lock, _release_gate_lock
-    lock_path = Path(td) / "serial-gate.lock"
-    first_lock = _acquire_gate_lock(lock_path)
-    child = subprocess.Popen(
-        [
-            sys.executable, "-c",
-            (
-                "from pathlib import Path; "
-                "from merge_gate.cli import _acquire_gate_lock, "
-                "_release_gate_lock; "
-                f"h=_acquire_gate_lock(Path({str(lock_path)!r})); "
-                "print('acquired', flush=True); _release_gate_lock(h)"
-            ),
-        ],
-        cwd=str(EXP), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True,
+    print("\n[13] MongoDB outer gate flock serializes complete gate entry")
+    lock_path = Path(td) / "outer-gate.lock"
+    context = multiprocessing.get_context("fork")
+    entered = context.Queue()
+    release = context.Event()
+    base_gate_config = {
+        "repo_root": str(repo), "target_subdir": ".", "thresholds": {},
+        "build_cmd": ["unused"], "test_cmd": ["unused"],
+        "integration_branch": "run/test", "gate_serialization_lock": str(lock_path),
+    }
+    first_config = Path(td) / "first-gate.json"
+    second_config = Path(td) / "second-gate.json"
+    first_config.write_text(json.dumps({
+        **base_gate_config, "gate_status_file": str(Path(td) / "first-status.json"),
+    }))
+    second_config.write_text(json.dumps({
+        **base_gate_config, "gate_status_file": str(Path(td) / "second-status.json"),
+    }))
+    first = context.Process(
+        target=_run_locked_gate_cli, args=(first_config, entered, release),
     )
+    second = context.Process(
+        target=_run_locked_gate_cli, args=(second_config, entered, release),
+    )
+    first.start()
     try:
-        time.sleep(0.2)
-        check("a second gate blocks while the first owns the run lock",
-              child.poll() is None)
+        entered.get(timeout=5)
+        second.start()
+        try:
+            entered.get(timeout=0.4)
+            second_entered_while_first_held = True
+        except Empty:
+            second_entered_while_first_held = False
+        check("second CLI gate blocks before the complete first gate exits",
+              not second_entered_while_first_held)
     finally:
-        _release_gate_lock(first_lock)
-    stdout, stderr = child.communicate(timeout=5)
-    check("the waiting gate proceeds after lock release",
-          child.returncode == 0 and stdout.strip() == "acquired",
-          stderr.strip())
+        release.set()
+        first.join(timeout=5)
+        if second.pid is not None:
+            second.join(timeout=5)
+    check("both serialized CLI gates finish after release",
+          first.exitcode == 0 and second.exitcode == 0)
 
 print("\n" + "="*62)
 print(f"FAILURES ({len(FAIL)}): " + "; ".join(FAIL) if FAIL else "ALL CHECKS PASSED")

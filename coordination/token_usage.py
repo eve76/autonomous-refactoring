@@ -176,9 +176,7 @@ def _normalize_model_usage(raw_model_usage: Any) -> tuple[list[dict], dict]:
             continue
         normalized = normalize_usage({
             "input_tokens": raw.get("inputTokens", 0),
-            "cache_creation_input_tokens": raw.get(
-                "cacheCreationInputTokens", 0
-            ),
+            "cache_creation_input_tokens": raw.get("cacheCreationInputTokens", 0),
             "cache_read_input_tokens": raw.get("cacheReadInputTokens", 0),
             "output_tokens": raw.get("outputTokens", 0),
         })
@@ -292,8 +290,7 @@ def _decorate_cost(record: dict) -> dict:
         value["effective_cost_usd"] = estimated
         value["cost_source"] = (
             "api_equivalent_estimate"
-            if provider == "subscription"
-            else "pinned_price_estimate"
+            if provider == "subscription" else "pinned_price_estimate"
         )
     elif has_reported:
         value["effective_cost_usd"] = round(
@@ -321,10 +318,8 @@ def append_orchestrator_usage(
     """Append one completed synchronous orchestrator turn atomically."""
     normalized_models, aggregate = _normalize_model_usage(model_usage)
     normalized = (
-        aggregate if normalized_models
-        else normalize_usage(
-            usage,
-            turns_or_calls=turns_or_calls,
+        aggregate if normalized_models else normalize_usage(
+            usage, turns_or_calls=turns_or_calls,
             reported_cost_usd=reported_cost_usd,
         )
     )
@@ -476,9 +471,25 @@ def parse_agent_log(path: Path, *, provider: str, model: str) -> dict:
     if result_usage is not None:
         normalized_models = []
         if result_model_usage:
-            normalized_models, usage = _normalize_model_usage(
-                result_model_usage
-            )
+            usage = empty_usage()
+            for model_name, raw in result_model_usage.items():
+                if not isinstance(raw, Mapping):
+                    continue
+                normalized = normalize_usage({
+                    "input_tokens": raw.get("inputTokens", 0),
+                    "cache_creation_input_tokens": raw.get(
+                        "cacheCreationInputTokens", 0
+                    ),
+                    "cache_read_input_tokens": raw.get(
+                        "cacheReadInputTokens", 0
+                    ),
+                    "output_tokens": raw.get("outputTokens", 0),
+                })
+                normalized_models.append({
+                    "model": str(model_name),
+                    **normalized,
+                })
+                usage = add_usage(usage, normalized)
             usage["turns_or_calls"] = _nonnegative_int(result_turns) or 1
             usage["sessions"] = 1
             try:
@@ -572,9 +583,7 @@ def collect_token_usage(
     return {
         "provider": provider,
         "billing_mode": (
-            "claude_subscription"
-            if provider == "subscription"
-            else "metered_api"
+            "claude_subscription" if provider == "subscription" else "metered_api"
         ),
         "totals": totals,
         "by_role": _by(records, "role"),
@@ -608,14 +617,14 @@ def collect_token_usage(
                 "comparison but not guaranteed to equal HTTP request count"
             ),
             "reported_cost_usd": (
-                "raw CLI field; it is not an incremental charge in Claude "
+                "raw CLI field; it is not incremental billing in Claude "
                 "subscription mode; historical DeepSeek logs use a misleading "
                 "*_usd key for a CNY value"
             ),
             "effective_cost_usd": (
                 "Anthropic API mode uses reported CLI cost plus estimates; "
-                "DeepSeek uses pinned estimates; subscription mode reports "
-                "an API-equivalent estimate, not actual incremental billing"
+                "DeepSeek uses pinned estimates; subscription reports an "
+                "API-equivalent estimate, not incremental billing"
             ),
             "effective_cost_cny": (
                 "DeepSeek only: pinned official RMB estimate used by the "

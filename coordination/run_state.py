@@ -40,8 +40,7 @@ class RunState:
     agent_model: str = ""
     optimization_fingerprint: str = ""
     # This excludes only transport identity. It permits an explicitly audited
-    # subscription -> OpenRouter resume while preserving all experiment,
-    # measurement, scope, budget, and validation settings.
+    # subscription -> OpenRouter resume while preserving experiment settings.
     optimization_core_fingerprint: str = ""
     provider_transitions: list[dict] = field(default_factory=list)
     # Immutable commit from which the run branch was created. Persist it

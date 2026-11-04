@@ -136,14 +136,16 @@ class BacklogStore:
     def mark_done(self, issue_id: str) -> None:
         if issue_id in self._backlog.items:
             self._backlog.items[issue_id].status = DONE
+            self._backlog.items[issue_id].assigned_to = None
+            self._backlog.items[issue_id].skip_reason = None
 
     def mark_skipped(self, issue_id: str, reason: str) -> None:
-        if issue_id in self._backlog.items:
+        if issue_id in self._backlog.items and self._backlog.items[issue_id].status != DONE:
             self._backlog.items[issue_id].status = SKIPPED
             self._backlog.items[issue_id].skip_reason = reason
 
     def return_to_todo(self, issue_id: str) -> None:
-        if issue_id in self._backlog.items:
+        if issue_id in self._backlog.items and self._backlog.items[issue_id].status != DONE:
             self._backlog.items[issue_id].status = TODO
             self._backlog.items[issue_id].assigned_to = None
 

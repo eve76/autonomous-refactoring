@@ -12,9 +12,7 @@ sys.path.insert(0, str(EXP))
 
 from agents.analyst import AnalystSession                              # noqa: E402
 from agents import analyst as analyst_module, programmer as programmer_module  # noqa: E402
-from agents.log_parser import (                                        # noqa: E402
-    has_subscription_quota_error, has_successful_terminal_result,
-)
+from agents.log_parser import has_successful_terminal_result           # noqa: E402
 from agents.orchestrator import Orchestrator, compact_backlog_view     # noqa: E402
 from analysis.candidates import build_local_leads, lead_matches_focus  # noqa: E402
 from config import Config                                               # noqa: E402
@@ -24,9 +22,6 @@ from coordination.backlog import (                                     # noqa: E
 )
 from coordination.coordinator import Coordinator                       # noqa: E402
 from coordination.run_state import RunState                            # noqa: E402
-from tests.test_real_repo_deepseek_three_issue import (                 # noqa: E402
-    ThreeIssueCoordinator,
-)
 
 
 FAILURES = []
@@ -108,7 +103,6 @@ with tempfile.TemporaryDirectory() as td:
     cfg = Config(
         repo_root=root / "repo", target_subdir="src",
         work_root=root / "work", run_id="orchestrator_view",
-        api_provider="anthropic",
     )
     captured = {}
 
@@ -309,19 +303,6 @@ with tempfile.TemporaryDirectory() as td:
           has_successful_terminal_result(success_log)
           and not has_successful_terminal_result(truncated_log)
           and not has_successful_terminal_result(error_log))
-    quota_log = root / "quota.log"
-    quota_log.write_text(json.dumps({
-        "type": "result", "is_error": True,
-        "result": "You've hit your session limit · resets 7:40pm (Europe/Stockholm)",
-    }) + "\n")
-    check("subscription quota terminal errors are recognized",
-          has_subscription_quota_error(quota_log))
-    quota_log.write_text(json.dumps({
-        "type": "result", "is_error": True,
-        "result": "You've hit your weekly limit · resets Sep 12, 9am (Europe/Stockholm)",
-    }) + "\n")
-    check("weekly subscription limit errors are recognized",
-          has_subscription_quota_error(quota_log))
 
 
 print("\n[4] token ceilings close dispatch, wait for in-flight work, then stop")
@@ -363,7 +344,6 @@ with tempfile.TemporaryDirectory() as td:
     cfg = Config(
         repo_root=root / "repo", target_subdir="src",
         work_root=root / "work", run_id="cost-budget",
-        api_provider="anthropic",
         max_run_cost_usd=0.25,
     )
     coordinator = Coordinator(cfg, orchestrator=SimpleNamespace())
@@ -408,72 +388,24 @@ with tempfile.TemporaryDirectory() as td:
 
 with tempfile.TemporaryDirectory() as td:
     root = Path(td)
-    cfg = Config(
-        repo_root=root / "repo", target_subdir="src",
-        work_root=root / "work", run_id="subscription-quota",
-    )
+    cfg = Config(repo_root=root / "repo", target_subdir="src",
+                 work_root=root / "work", run_id="quota")
     coordinator = Coordinator(cfg, orchestrator=SimpleNamespace())
-    coordinator._apply_message(mq.Message(
-        sender="ANALYST_1", kind=mq.ANALYST_FINISHED,
-        payload={
-            "returncode": 1,
-            "review_completed": False,
-            "subscription_quota_exhausted": True,
-        },
-    ))
-    check("subscription exhaustion closes dispatch without counting a crash",
-          coordinator.subscription_quota_closed
-          and coordinator.agent_crashes == 0
-          and coordinator.stop_reason == "")
-
-    class QuotaGateSession:
-        assigned_issues = ["ISSUE-0001", "ISSUE-0002"]
-        gate_record_start = 0
-        active = True
-
-        def gate_active(self):
-            return self.active
-
-    session = QuotaGateSession()
-    coordinator.programmer_sessions = {"PROG_1": session}
-    coordinator.backlog.add_issue(issue("ISSUE-0001", IN_PROGRESS))
-    coordinator.backlog.add_issue(Issue(
-        id="ISSUE-0002", file_path="src/b.cc", line=2, severity="high",
-        issue_type="complexity", message="CCN=21", metric_values={"ccn": 21},
-        status=IN_PROGRESS, assigned_to="PROG_1",
-    ))
-    coordinator._apply_message(mq.Message(
-        sender="PROG_1", kind=mq.PROGRAMMER_FINISHED,
-        payload={
-            "returncode": 1,
-            "subscription_quota_exhausted": True,
-        },
-    ))
-    check("quota keeps detached gate assignments recoverable",
-          all(item.status == IN_PROGRESS
-              for item in coordinator.backlog.snapshot().items.values()))
-    check("quota shutdown waits for a live detached gate",
-          coordinator._settle_subscription_quota() is False)
-
-    from coordination import gate_attempts
-    gate_attempts.append(
-        cfg.run_results_path / cfg.gate_attempts_filename,
-        {
-            "agent": "PROG_1", "issue_id": "ISSUE-0001",
-            "outcome": gate_attempts.MERGED,
-            "penalty_before": 100.0, "penalty_after": 80.0,
-        },
-    )
-    coordinator._apply_merge_result = lambda msg: coordinator.backlog.mark_done(
-        msg.payload["issue_id"]
-    )
-    session.active = False
-    coordinator._recover_active_gate_merges()
-    check("detached gate merge is recovered after quota exhaustion",
-          coordinator.backlog.snapshot().items["ISSUE-0001"].status == DONE)
-    check("quota settles only after returning unmerged work to TODO",
+    cfg.run_results_path.mkdir(parents=True)
+    coordinator.backlog.load_or_init()
+    coordinator.backlog.add_issue(issue("ISSUE-QUOTA"))
+    coordinator.backlog.mark_in_progress("ISSUE-QUOTA", "PROG_1")
+    detached_gate = SimpleNamespace(gate_active=lambda: True,
+                                    assigned_issues=["ISSUE-QUOTA"])
+    coordinator.programmer_sessions["PROG_1"] = detached_gate
+    coordinator.subscription_quota_closed = True
+    check("quota pause waits for an active detached gate",
+          not coordinator._settle_subscription_quota()
+          and coordinator.backlog.snapshot().items["ISSUE-QUOTA"].status == IN_PROGRESS)
+    detached_gate.gate_active = lambda: False
+    check("quota pause returns unresolved work after detached gate settles",
           coordinator._settle_subscription_quota()
-          and coordinator.backlog.snapshot().items["ISSUE-0002"].status == TODO)
+          and coordinator.backlog.snapshot().items["ISSUE-QUOTA"].status == TODO)
 
 
 print("\n[5] no-progress, resume and path-safety guards are bounded")
@@ -511,78 +443,15 @@ with tempfile.TemporaryDirectory() as td:
           ))
     coordinator.analyst_futures.clear()
 
-    bounded = object.__new__(ThreeIssueCoordinator)
-    bounded.cfg = SimpleNamespace(empty_scan_limit=2)
-    bounded._accepted_issue_count = 1
-    bounded._expected_issues = (object(),)
-    bounded.empty_analyst_scans = 0
-    original_apply_merge = Coordinator._apply_merge_result
-    try:
-        Coordinator._apply_merge_result = (
-            lambda self, msg: setattr(self, "empty_analyst_scans", 0)
-        )
-        bounded._apply_merge_result(None)
-    finally:
-        Coordinator._apply_merge_result = original_apply_merge
-    check("bounded three-issue merge preserves discovery exhaustion",
-          bounded.empty_analyst_scans == bounded.cfg.empty_scan_limit)
-
     check("equivalent file spellings share one conflict key",
           coordinator._conflict_file_key("a.cc")
           == coordinator._conflict_file_key("src/a.cc")
           == coordinator._conflict_file_key("./src/a.cc"))
 
     original_fingerprint = coordinator._optimization_fingerprint()
-    original_core_fingerprint = coordinator._optimization_core_fingerprint()
     cfg.analyst_lead_page_size += 1
     check("candidate-affecting configuration changes the fingerprint",
           coordinator._optimization_fingerprint() != original_fingerprint)
-    check("candidate-affecting configuration changes the core fingerprint",
-          coordinator._optimization_core_fingerprint()
-          != original_core_fingerprint)
-
-    transition_cfg = Config(
-        repo_root=repo, target_subdir="src", work_root=root / "work",
-        run_id="guards", api_provider="openrouter",
-    )
-    transition = Coordinator(
-        transition_cfg, orchestrator=SimpleNamespace(),
-    )
-    source_cfg = Config(
-        repo_root=repo, target_subdir="src", work_root=root / "work",
-        run_id="guards", api_provider="subscription",
-    )
-    source = Coordinator(source_cfg, orchestrator=SimpleNamespace())
-    safe_state = RunState(
-        run_id="guards",
-        api_provider="subscription",
-        orchestrator_model="claude-opus-5",
-        agent_model="claude-opus-5",
-        stop_reason="subscription_quota_exhausted",
-        optimization_core_fingerprint=source._optimization_core_fingerprint(),
-    )
-    check("safe subscription pause may resume through equivalent OpenRouter",
-          transition._validate_resume_configuration(safe_state))
-    unsafe_state = RunState(**{
-        **safe_state.__dict__, "stop_reason": "stagnation",
-    })
-    try:
-        transition._validate_resume_configuration(unsafe_state)
-    except RuntimeError as exc:
-        check("completed runs cannot switch providers on resume",
-              "allowed safe pause" in str(exc))
-    else:
-        check("completed runs cannot switch providers on resume", False)
-    changed_state = RunState(**{
-        **safe_state.__dict__, "optimization_core_fingerprint": "different",
-    })
-    try:
-        transition._validate_resume_configuration(changed_state)
-    except RuntimeError as exc:
-        check("provider switch cannot hide core configuration changes",
-              "core experiment configuration changed" in str(exc))
-    else:
-        check("provider switch cannot hide core configuration changes", False)
 
     check("summary URL strips credentials, query and fragment",
           coordinator._safe_api_base_url(

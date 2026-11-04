@@ -17,6 +17,8 @@ import argparse
 import fcntl
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -58,7 +60,7 @@ def _read_accumulated_gate_time(path: Path) -> float:
 
 
 def _acquire_gate_lock(path: Path):
-    """Block until this process exclusively owns the run's merge gate."""
+    """Block until this process owns the run-level validation gate."""
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = path.open("a+")
     try:
@@ -76,6 +78,27 @@ def _release_gate_lock(handle) -> None:
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
     finally:
         handle.close()
+
+
+def _shutdown_mongodb_bazel(worktree: Path) -> None:
+    """Release this worktree's Bazel server after all gate validation finishes."""
+    bazel = shutil.which("bazel")
+    if bazel is None:
+        print("[gate] Bazel shutdown skipped: executable not found", file=sys.stderr)
+        return
+    try:
+        result = subprocess.run(
+            [bazel, "shutdown"], cwd=str(worktree),
+            capture_output=True, text=True, timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"[gate] Bazel shutdown failed: {exc}", file=sys.stderr)
+        return
+    if result.returncode:
+        print(
+            f"[gate] Bazel shutdown exited {result.returncode}: "
+            f"{result.stderr.strip()}", file=sys.stderr,
+        )
 
 
 def main() -> int:
@@ -158,6 +181,7 @@ def main() -> int:
         ),
         build_timeout_sec=int(cfg.get("build_timeout_sec", 60 * 60)),
         test_timeout_sec=int(cfg.get("test_timeout_sec", 60 * 60)),
+        dynamic_config=cfg.get("dynamic_config"),
     )
     status_file = (
         Path(cfg["gate_status_file"])
@@ -178,33 +202,38 @@ def main() -> int:
             "started_at": gate_queued_at,
             "accumulated_sec": accumulated_sec,
             "active": True,
-            "phase": (
-                "waiting_for_serial_gate" if gate_lock_path else "running"
-            ),
-            "running_started_at": (
-                None if gate_lock_path else gate_queued_at
-            ),
+            "phase": "waiting_for_serial_gate" if gate_lock_path else "running",
+            "running_started_at": None if gate_lock_path else gate_queued_at,
         })
     lock_handle = None
+    running_started_at = None
     try:
         if gate_lock_path is not None:
             lock_handle = _acquire_gate_lock(gate_lock_path)
             running_started_at = time.time()
+            # Waiting for the serial gate is not programmer work. Persist it
+            # before the build begins so it remains excluded even if this
+            # detached gate process exits without writing a final marker.
+            accumulated_sec += max(0.0, running_started_at - gate_queued_at)
             if status_file is not None:
                 _write_gate_status(status_file, {
                     "agent_id": cfg.get("agent_id", ""),
                     "issue_id": args.issue_id,
                     "pid": os.getpid(),
-                    # Preserve the queue-entry time so all non-model time is
-                    # subtracted from Programmer runtime accounting.
                     "started_at": gate_queued_at,
                     "running_started_at": running_started_at,
                     "accumulated_sec": accumulated_sec,
                     "active": True,
                     "phase": "running",
                 })
+        elif status_file is not None:
+            running_started_at = gate_queued_at
         result = gate.run()
     finally:
+        # Keep the serial gate lock until this worktree's persistent Bazel
+        # server has stopped. The shared on-disk build cache remains intact.
+        if lock_handle is not None and cfg["target_subdir"] == "src/mongo/db/query":
+            _shutdown_mongodb_bazel(worktree)
         if status_file is not None:
             finished_at = time.time()
             _write_gate_status(status_file, {
@@ -214,7 +243,9 @@ def main() -> int:
                 "started_at": gate_queued_at,
                 "finished_at": finished_at,
                 "accumulated_sec": (
-                    accumulated_sec + max(0.0, finished_at - gate_queued_at)
+                    accumulated_sec + max(
+                        0.0, finished_at - (running_started_at or finished_at)
+                    )
                 ),
                 "active": False,
                 "phase": "finished",

@@ -17,12 +17,20 @@ SUITES = [
     ("per-metric distribution statistics (Tables 4.1 / 5.1)", "test_metric_stats.py"),
     ("reproduction artefacts (history, plot, state, summary)", "test_artifacts.py"),
     ("two-tier stuck-agent policy", "test_stuck_policy.py"),
+    ("MongoDB subscription supervisor reconstruction", "test_mongodb_supervisor.py"),
     ("gate failure counts (§5.1 / §5.4)", "test_failure_counts.py"),
     ("issue attempt history and dispatch limits", "test_issue_attempt_policy.py"),
-    ("Anthropic / OpenRouter / DeepSeek provider configuration", "test_provider_config.py"),
+    ("subscription and API provider configuration", "test_provider_config.py"),
     ("provider-neutral token usage accounting", "test_token_usage.py"),
     ("Go cognitive complexity via gocognit", "test_go_cognitive.py"),
     ("conservative token-saving stages 2 and 3", "test_token_optimizations.py"),
+    ("MongoDB offline dynamic benchmark metrics", "test_mongodb_dynamic_metrics.py"),
+    ("FerretDB offline dynamic benchmark metrics", "test_ferretdb_dynamic_metrics.py"),
+    ("dynamic gate modes and safe benchmark artifacts", "test_dynamic_gate.py"),
+    ("unified provider × static/dynamic mode matrix", "test_unified_mode_matrix.py"),
+    ("coordinator dispatch and recovery lifecycle", "test_coordination_lifecycle.py"),
+    ("FerretDB environment setup policy", "test_ferretdb_environment_bootstrap.py"),
+    ("standalone source relocation", "test_standalone_package.py"),
 ]
 
 

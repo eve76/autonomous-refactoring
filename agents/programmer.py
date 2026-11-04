@@ -46,6 +46,8 @@ class ProgrammerSession:
     queue: Queue
     process: Optional[AgentProcess] = None
     started_at: Optional[float] = None
+    timeout_started_at: Optional[float] = None
+    validation_at_timeout_start: float = 0.0
     log_path: Optional[Path] = None
     assigned_issues: list[str] = field(default_factory=list)
     issue_specs: list[dict] = field(default_factory=list)
@@ -68,16 +70,32 @@ class ProgrammerSession:
     def runtime_sec(self) -> float:
         if self.started_at is None:
             return 0.0
-        wall = time.time() - self.started_at
+        now = time.time()
+        wall = now - (self.timeout_started_at or self.started_at)
+        validation = max(
+            0.0,
+            self._validation_elapsed(now) - self.validation_at_timeout_start,
+        )
+        return max(0.0, wall - validation)
+
+    def _validation_elapsed(self, now: float) -> float:
         status = self._read_gate_status()
         if status is None:
-            return wall
+            return 0.0
         validation = max(0.0, float(status.get("accumulated_sec", 0.0)))
         if self._status_is_live(status):
-            validation += max(
-                0.0, time.time() - float(status.get("started_at", 0.0))
-            )
-        return max(0.0, wall - validation)
+            running_started_at = status.get("running_started_at")
+            if running_started_at is not None:
+                validation += max(0.0, now - float(running_started_at))
+            elif status.get("active", False):
+                validation += max(0.0, now - float(status.get("started_at", now)))
+        return validation
+
+    def reset_timeout_clock(self) -> None:
+        """Give a successful merge a fresh non-validation work budget."""
+        now = time.time()
+        self.timeout_started_at = now
+        self.validation_at_timeout_start = self._validation_elapsed(now)
 
     def edits_made(self) -> bool:
         return self.process.edits_made if self.process is not None else False
@@ -122,12 +140,12 @@ class ProgrammerSession:
         status = self.gate_status()
         if status is None:
             return 0.0
-        if status.get("phase") == "waiting_for_serial_gate":
+        # A queued gate has not touched the repository yet. Its wait is not
+        # validation runtime and must not exhaust the active-gate deadline.
+        running_started_at = status.get("running_started_at")
+        if running_started_at is None:
             return 0.0
-        started_at = status.get(
-            "running_started_at", status.get("started_at", 0.0)
-        )
-        return max(0.0, time.time() - float(started_at))
+        return max(0.0, time.time() - float(running_started_at))
 
     def tail_log(self, max_chars: int = 4000) -> str:
         """Return the last `max_chars` characters of assistant text."""
@@ -190,6 +208,24 @@ class ProgrammerSession:
                 str(self.cfg.gate_serialization_lock_path)
                 if self.cfg.serialize_merge_gate else ""
             ),
+            "dynamic_config": {
+                "dynamic_mode": self.cfg.dynamic_mode,
+                "dynamic_repetitions": self.cfg.dynamic_repetitions,
+                "dynamic_max_cv": self.cfg.dynamic_max_cv,
+                "dynamic_tolerance": self.cfg.dynamic_tolerance,
+                "dynamic_weights": self.cfg.dynamic_weights,
+                "dynamic_ferretdb_url_env": self.cfg.dynamic_ferretdb_url_env,
+                "dynamic_bazel_binary": self.cfg.dynamic_bazel_binary,
+                "dynamic_timeout_sec": self.cfg.dynamic_timeout_sec,
+                "production_profile": self.cfg.production_profile,
+                # Config carries an environment-variable name, never its value.
+                "dynamic_artifact_dir": str(
+                    self.cfg.run_results_path / "benchmarks" / self.programmer_id
+                ),
+                "dynamic_baseline_state_path": str(
+                    self.cfg.dynamic_baseline_state_path
+                ),
+            },
         }
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
         cfg_path.write_text(json.dumps(cfg_payload, indent=2))
@@ -246,6 +282,8 @@ class ProgrammerSession:
             env=agent_subprocess_environment(self.cfg),
         )
         self.started_at = time.time()
+        self.timeout_started_at = self.started_at
+        self.validation_at_timeout_start = 0.0
 
     def _wait_and_collect(self) -> None:
         if self.process is None:

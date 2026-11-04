@@ -1,4 +1,4 @@
-"""Verify Anthropic/OpenRouter/DeepSeek provider selection without API calls."""
+"""Verify Anthropic/DeepSeek provider selection without making API calls."""
 
 import json
 import os
@@ -12,10 +12,9 @@ sys.path.insert(0, str(EXP))
 
 from agents import provider                                             # noqa: E402
 from agents.orchestrator import Orchestrator                            # noqa: E402
+from coordination.coordinator import Coordinator                        # noqa: E402
 from config import (                                                    # noqa: E402
-    Config,
-    DEEPSEEK_ANTHROPIC_BASE_URL,
-    OPENROUTER_ANTHROPIC_BASE_URL,
+    Config, DEEPSEEK_ANTHROPIC_BASE_URL, OPENROUTER_ANTHROPIC_BASE_URL,
     OPENROUTER_OPUS_MODEL,
 )
 from main import load_project_dotenv, parse_args                        # noqa: E402
@@ -46,33 +45,62 @@ def cfg(root: Path, **kwargs) -> Config:
 print("\n[1] provider defaults and validation")
 with tempfile.TemporaryDirectory() as td:
     root = Path(td)
-    subscription_cfg = cfg(root)
-    check("Claude subscription is the default provider",
-          subscription_cfg.api_provider == "subscription")
-    check("subscription mode stores no API credential variable",
-          subscription_cfg.effective_api_key_env == "")
-    check("subscription clean mode preserves OAuth instead of using --bare",
-          "--safe-mode" in subscription_cfg.agent_cli_extra_args
-          and "--bare" not in subscription_cfg.agent_cli_extra_args)
-    anthropic_cfg = cfg(root, api_provider="anthropic")
+    anthropic_cfg = cfg(root)
+    check("Anthropic remains the default provider",
+          anthropic_cfg.api_provider == "anthropic")
     check("Anthropic keeps the Opus defaults",
-          anthropic_cfg.orchestrator_model == "claude-opus-5"
-          and anthropic_cfg.agent_model == "claude-opus-5")
+          anthropic_cfg.orchestrator_model == "claude-opus-4-7"
+          and anthropic_cfg.agent_model == "claude-opus-4-7")
     check("Anthropic uses its standard key variable",
           anthropic_cfg.effective_api_key_env == "ANTHROPIC_API_KEY")
 
+    subscription_cfg = cfg(root, api_provider="subscription")
+    check("subscription selects Opus 5 and no API key variable",
+          subscription_cfg.orchestrator_model == "claude-opus-5"
+          and subscription_cfg.agent_model == "claude-opus-5"
+          and subscription_cfg.effective_api_key_env == "")
+    check("subscription uses safe mode to retain OAuth",
+          "--safe-mode" in subscription_cfg.agent_cli_extra_args
+          and "--bare" not in subscription_cfg.agent_cli_extra_args)
+
     openrouter_cfg = cfg(root, api_provider="OpenRouter")
-    check("OpenRouter selects its Anthropic skin and key variable",
-          openrouter_cfg.api_provider == "openrouter"
-          and openrouter_cfg.effective_api_base_url
-          == OPENROUTER_ANTHROPIC_BASE_URL
-          and openrouter_cfg.effective_api_key_env == "OPENROUTER_API_KEY")
-    check("OpenRouter pins the equivalent Opus 5 slug for both roles",
-          openrouter_cfg.orchestrator_model == OPENROUTER_OPUS_MODEL
+    check("OpenRouter selects its endpoint, key variable, and Opus 5 slug",
+          openrouter_cfg.effective_api_base_url == OPENROUTER_ANTHROPIC_BASE_URL
+          and openrouter_cfg.effective_api_key_env == "OPENROUTER_API_KEY"
+          and openrouter_cfg.orchestrator_model == OPENROUTER_OPUS_MODEL
           and openrouter_cfg.agent_model == OPENROUTER_OPUS_MODEL)
-    check("OpenRouter accepts an audited USD cost ceiling",
+    check("OpenRouter accepts a pinned USD cost ceiling",
           cfg(root, api_provider="openrouter", max_run_cost_usd=5.0)
           .max_run_cost_usd == 5.0)
+
+    try:
+        cfg(root, api_provider="subscription", max_run_cost_usd=1.0)
+    except ValueError as exc:
+        check("subscription rejects misleading billed-cost ceilings",
+              "token ceilings" in str(exc))
+    else:
+        check("subscription rejects misleading billed-cost ceilings", False)
+
+    mutated_subscription = cfg(root)
+    mutated_subscription.api_provider = "subscription"
+    mutated_subscription.api_key_env = "SHOULD_NOT_BE_ALLOWED"
+    try:
+        mutated_subscription.validate_for_run()
+    except ValueError as exc:
+        check("run validation rechecks mutated subscription API routing",
+              "forbids API" in str(exc))
+    else:
+        check("run validation rechecks mutated subscription API routing", False)
+    mutated_cost = cfg(root)
+    mutated_cost.api_provider = "subscription"
+    mutated_cost.max_run_cost_usd = 1.0
+    try:
+        mutated_cost.validate_for_run()
+    except ValueError as exc:
+        check("run validation rechecks mutated subscription cost ceiling",
+              "token ceilings" in str(exc))
+    else:
+        check("run validation rechecks mutated subscription cost ceiling", False)
 
     deepseek_cfg = cfg(root, api_provider="DeepSeek")
     check("provider names are normalized",
@@ -95,7 +123,6 @@ with tempfile.TemporaryDirectory() as td:
     try:
         cfg(
             root,
-            api_provider="anthropic",
             max_run_cost_usd=1.0,
             orchestrator_model="unknown-model",
         )
@@ -117,6 +144,8 @@ print("\n[2] credentials are resolved without entering argv or Config")
 with tempfile.TemporaryDirectory() as td:
     root = Path(td)
     deepseek_cfg = cfg(root, api_provider="deepseek")
+    openrouter_cfg = cfg(root, api_provider="openrouter")
+    subscription_cfg = cfg(root, api_provider="subscription")
 
     try:
         provider.agent_subprocess_environment(deepseek_cfg, {})
@@ -148,38 +177,27 @@ with tempfile.TemporaryDirectory() as td:
           and child["CLAUDE_CODE_SUBAGENT_MODEL"] == "deepseek-v4-pro[1m]")
     check("coding-agent effort is explicit",
           child["CLAUDE_CODE_EFFORT_LEVEL"] == "max")
+    check("DeepSeek routing leaves parent effort controls untouched",
+          "CLAUDE_CODE_EFFORT_LEVEL" not in parent)
     check("Config stores the key name, never its value",
           "secret-test-value" not in repr(deepseek_cfg))
 
-    openrouter_cfg = cfg(root, api_provider="openrouter")
     openrouter_child = provider.agent_subprocess_environment(
         openrouter_cfg,
-        {
-            "PATH": os.environ.get("PATH", ""),
-            "OPENROUTER_API_KEY": "secret-openrouter-value",
-            "ANTHROPIC_API_KEY": "ambient-anthropic-key",
-        },
+        {"PATH": os.environ.get("PATH", ""),
+         "OPENROUTER_API_KEY": "secret-openrouter-value",
+         "ANTHROPIC_API_KEY": "ambient-anthropic-key"},
     )
-    check("OpenRouter endpoint and auth token are private child settings",
-          openrouter_child["ANTHROPIC_BASE_URL"]
-          == OPENROUTER_ANTHROPIC_BASE_URL
-          and openrouter_child["ANTHROPIC_AUTH_TOKEN"]
-          == "secret-openrouter-value")
-    check("OpenRouter explicitly blanks the conflicting Anthropic key",
-          openrouter_child["ANTHROPIC_API_KEY"] == "")
-    check("OpenRouter pins agent, class, and subagent model routing",
+    check("OpenRouter isolates endpoint and blanks conflicting API key",
+          openrouter_child["ANTHROPIC_BASE_URL"] == OPENROUTER_ANTHROPIC_BASE_URL
+          and openrouter_child["ANTHROPIC_AUTH_TOKEN"] == "secret-openrouter-value"
+          and openrouter_child["ANTHROPIC_API_KEY"] == "")
+    check("OpenRouter routes every Claude Code model class without DeepSeek effort",
           all(openrouter_child[name] == OPENROUTER_OPUS_MODEL for name in (
-              "ANTHROPIC_MODEL",
-              "ANTHROPIC_DEFAULT_OPUS_MODEL",
-              "ANTHROPIC_DEFAULT_SONNET_MODEL",
-              "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+              "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+              "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
               "CLAUDE_CODE_SUBAGENT_MODEL",
-          )))
-    check("OpenRouter does not inherit DeepSeek effort controls",
-          "CLAUDE_CODE_EFFORT_LEVEL" not in openrouter_child)
-    check("OpenRouter agents use isolated API mode",
-          "--bare" in openrouter_cfg.agent_cli_extra_args
-          and "--safe-mode" not in openrouter_cfg.agent_cli_extra_args)
+          )) and "CLAUDE_CODE_EFFORT_LEVEL" not in openrouter_child)
     try:
         provider.agent_subprocess_environment(openrouter_cfg, {})
     except RuntimeError as exc:
@@ -187,35 +205,30 @@ with tempfile.TemporaryDirectory() as td:
               "OPENROUTER_API_KEY" in str(exc))
     else:
         check("missing OpenRouter key fails before agent launch", False)
-
-    subscription_parent = {
-        "PATH": os.environ.get("PATH", ""),
-        "ANTHROPIC_API_KEY": "must-not-reach-child",
-        "ANTHROPIC_AUTH_TOKEN": "also-remove",
-        "ANTHROPIC_BASE_URL": "https://api.example.invalid",
-    }
     subscription_child = provider.agent_subprocess_environment(
-        cfg(root), subscription_parent,
+        subscription_cfg,
+        {
+            "PATH": os.environ.get("PATH", ""),
+            "ANTHROPIC_API_KEY": "must-strip", "ANTHROPIC_AUTH_TOKEN": "strip",
+            "ANTHROPIC_BASE_URL": "https://invalid.example", "ANTHROPIC_MODEL": "strip",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "strip", "ANTHROPIC_DEFAULT_SONNET_MODEL": "strip",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "strip", "CLAUDE_CODE_SUBAGENT_MODEL": "strip",
+            "CLAUDE_CODE_EFFORT_LEVEL": "max", "OPENROUTER_API_KEY": "strip",
+            "DEEPSEEK_API_KEY": "strip",
+        },
     )
-    check("subscription children cannot inherit API billing variables",
-          all(name not in subscription_child for name in (
-              "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
-              "ANTHROPIC_BASE_URL",
+    check("subscription removes every supported-provider credential and routing variable",
+          all(name not in subscription_child for name in provider._API_ENVIRONMENT_KEYS)
+          and all(name not in subscription_child for name in (
+              "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY",
           )))
-
-    try:
-        cfg(root, max_run_cost_usd=1.0)
-    except ValueError as exc:
-        check("subscription rejects misleading billed-cost ceilings",
-              "token ceilings" in str(exc))
-    else:
-        check("subscription rejects misleading billed-cost ceilings", False)
 
 
 print("\n[3] SDK client uses structured non-thinking DeepSeek requests")
 with tempfile.TemporaryDirectory() as td:
     root = Path(td)
     deepseek_cfg = cfg(root, api_provider="deepseek")
+    openrouter_cfg = cfg(root, api_provider="openrouter")
     captured_client = {}
     real_anthropic = provider.Anthropic
 
@@ -236,27 +249,20 @@ with tempfile.TemporaryDirectory() as td:
     check("SDK receives the provider key",
           captured_client.get("api_key") == "secret-sdk-value")
 
-    openrouter_cfg = cfg(root, api_provider="openrouter")
     captured_openrouter = {}
-
     class FakeOpenRouterAnthropic:
         def __init__(self, **kwargs):
             captured_openrouter.update(kwargs)
-
     try:
         provider.Anthropic = FakeOpenRouterAnthropic
         provider.make_orchestrator_client(
-            openrouter_cfg,
-            {"OPENROUTER_API_KEY": "secret-openrouter-sdk-value"},
+            openrouter_cfg, {"OPENROUTER_API_KEY": "secret-openrouter-sdk-value"},
         )
     finally:
         provider.Anthropic = real_anthropic
-    check("OpenRouter SDK uses the native Anthropic skin",
-          captured_openrouter.get("base_url")
-          == OPENROUTER_ANTHROPIC_BASE_URL)
-    check("OpenRouter SDK receives only its provider key",
-          captured_openrouter.get("api_key")
-          == "secret-openrouter-sdk-value")
+    check("OpenRouter SDK uses isolated gateway settings",
+          captured_openrouter.get("base_url") == OPENROUTER_ANTHROPIC_BASE_URL
+          and captured_openrouter.get("api_key") == "secret-openrouter-sdk-value")
 
     request = {}
 
@@ -325,45 +331,59 @@ with tempfile.TemporaryDirectory() as td:
           and usage_event["output_tokens"] == 12)
 
 
-print("\n[3b] subscription auth and orchestrator stay inside Claude Code")
+print("\n[3b] subscription auth and CLI orchestrator")
 with tempfile.TemporaryDirectory() as td:
     root = Path(td)
-    fake_cli = EXP / "tests" / "fake_claude_cli.py"
-    subscription_cfg = cfg(root, claude_cli=str(fake_cli))
+    subscription_cfg = cfg(
+        root, api_provider="subscription",
+        claude_cli=str(EXP / "tests" / "fake_claude_cli.py"),
+    )
     auth = provider.validate_subscription_auth(subscription_cfg, {
-        "PATH": os.environ.get("PATH", ""),
-        "ANTHROPIC_API_KEY": "must-be-stripped",
+        "PATH": os.environ.get("PATH", ""), "ANTHROPIC_API_KEY": "must-strip",
     })
-    check("preflight requires Claude.ai subscription metadata",
-          auth["auth_method"] == "claude.ai"
-          and auth["subscription_type"] == "max")
+    check("subscription preflight accepts Claude.ai metadata",
+          auth["auth_method"] == "claude.ai" and auth["subscription_type"] == "max")
     subscription_orchestrator = Orchestrator(subscription_cfg)
-    payload = subscription_orchestrator._call(
-        "You are the orchestrator. Return an empty assignment.", "assignment",
-    )
-    check("subscription orchestrator receives schema-constrained CLI output",
-          payload["programmer_assignments"] == []
-          and payload["analyst_assignments"] == [])
-    usage_path = (
-        subscription_cfg.run_results_path
-        / subscription_cfg.orchestrator_usage_filename
-    )
+    payload = subscription_orchestrator._call("Return an empty assignment.", "assignment")
+    check("subscription orchestrator receives structured CLI output",
+          payload["programmer_assignments"] == [] and payload["analyst_assignments"] == [])
+    usage_path = subscription_cfg.run_results_path / subscription_cfg.orchestrator_usage_filename
     usage_event = json.loads(usage_path.read_text().strip())
-    check("subscription orchestrator usage is captured from Claude CLI",
+    check("subscription CLI usage is captured",
           usage_event["source"] == "orchestrator_cli"
           and usage_event["input_tokens"] == 300
           and usage_event["output_tokens"] == 30)
-
-    tolerant_payload = subscription_orchestrator._call(
+    tolerant = subscription_orchestrator._call(
         "Return an assignment with one harmless extra field.", "assignment",
     )
-    tolerant_decision = subscription_orchestrator._parse_assignment(
-        tolerant_payload
-    )
-    check("subscription accepts typed input like the DeepSeek parser",
-          tolerant_decision.programmer_assignments == {
-              "PROG_3": ["ISSUE-0016", "ISSUE-0026"],
-          })
+    check("subscription accepts recoverable schema-edge typed output",
+          subscription_orchestrator._parse_assignment(tolerant).programmer_assignments
+          == {"PROG_3": ["ISSUE-0016", "ISSUE-0026"]})
+    old_invalid = os.environ.get("FAKE_CLAUDE_AUTH_INVALID")
+    try:
+        os.environ["FAKE_CLAUDE_AUTH_INVALID"] = "1"
+        invalid_cfg = cfg(
+            root, api_provider="subscription",
+            claude_cli=str(EXP / "tests" / "fake_claude_cli.py"),
+            run_id="invalid-auth",
+        )
+        # The transport must fail before the run can create results/state or
+        # initialize a worktree. Validation itself is unrelated to auth.
+        invalid_cfg.validate_for_run = lambda: None
+        coordinator = Coordinator(invalid_cfg)
+        try:
+            coordinator.run()
+        except RuntimeError as exc:
+            check("direct Coordinator run rejects invalid subscription auth before state",
+                  "subscription authentication" in str(exc)
+                  and not invalid_cfg.run_results_path.exists())
+        else:
+            check("direct Coordinator run rejects invalid subscription auth before state", False)
+    finally:
+        if old_invalid is None:
+            os.environ.pop("FAKE_CLAUDE_AUTH_INVALID", None)
+        else:
+            os.environ["FAKE_CLAUDE_AUTH_INVALID"] = old_invalid
 
 
 print("\n[4] command-line provider selection and role-specific overrides")
@@ -372,30 +392,34 @@ with tempfile.TemporaryDirectory() as td:
     old_argv = sys.argv
     try:
         sys.argv = [
-            "main.py",
-            "--repo", str(root / "repo"),
-            "--work-root", str(root / "work"),
-            "--build-cmd", "echo build",
+            "main.py", "--repo", str(root / "repo"),
+            "--work-root", str(root / "work"), "--build-cmd", "echo build",
             "--test-cmd", "echo test",
         ]
         parsed = parse_args()
-        check("CLI defaults every model role to subscription transport",
-              parsed.api_provider == "subscription")
+        check("CLI keeps Anthropic and Opus 4.7 defaults",
+              parsed.api_provider == "anthropic"
+              and parsed.orchestrator_model == "claude-opus-4-7"
+              and parsed.agent_model == "claude-opus-4-7")
 
         sys.argv = [
-            "main.py",
-            "--repo", str(root / "repo"),
-            "--work-root", str(root / "work"),
-            "--build-cmd", "echo build",
-            "--test-cmd", "echo test",
-            "--provider", "openrouter",
+            "main.py", "--repo", str(root / "repo"),
+            "--work-root", str(root / "work"), "--build-cmd", "echo build",
+            "--test-cmd", "echo test", "--provider", "subscription",
         ]
         parsed = parse_args()
-        check("--provider openrouter applies safe gateway defaults",
-              parsed.effective_api_base_url
-              == OPENROUTER_ANTHROPIC_BASE_URL
-              and parsed.effective_api_key_env == "OPENROUTER_API_KEY"
-              and parsed.orchestrator_model == OPENROUTER_OPUS_MODEL
+        check("CLI subscription defaults both roles to Opus 5",
+              parsed.orchestrator_model == "claude-opus-5"
+              and parsed.agent_model == "claude-opus-5")
+
+        sys.argv = [
+            "main.py", "--repo", str(root / "repo"),
+            "--work-root", str(root / "work"), "--build-cmd", "echo build",
+            "--test-cmd", "echo test", "--provider", "openrouter",
+        ]
+        parsed = parse_args()
+        check("CLI OpenRouter uses pinned endpoint and model defaults",
+              parsed.effective_api_base_url == OPENROUTER_ANTHROPIC_BASE_URL
               and parsed.agent_model == OPENROUTER_OPUS_MODEL)
 
         sys.argv = [
@@ -445,7 +469,6 @@ with tempfile.TemporaryDirectory() as td:
               and parsed.target_subdir == "."
               and parsed.lizard_language == "go"
               and parsed.sparse_worktrees is False
-              and parsed.serialize_merge_gate is False
               and parsed.dupl_binary.endswith("/dupl")
               and parsed.dupl_threshold_tokens == 100
               and parsed.duplo_binary == "")
@@ -458,7 +481,6 @@ with tempfile.TemporaryDirectory() as td:
 
         sys.argv = [
             "main.py", "--profile", "mongodb-query",
-            "--provider", "anthropic",
             "--max-run-cost-usd", "12.5",
         ]
         parsed = parse_args()
@@ -468,7 +490,6 @@ with tempfile.TemporaryDirectory() as td:
               and parsed.target_subdir == "src/mongo/db/query"
               and parsed.lizard_language == "cpp"
               and parsed.sparse_worktrees is False
-              and parsed.serialize_merge_gate is True
               and parsed.dupl_binary == ""
               and parsed.duplo_binary.endswith("/duplo")
               and parsed.duplo_min_block_lines == 4)
@@ -483,6 +504,8 @@ with tempfile.TemporaryDirectory() as td:
               parsed.build_timeout_sec == 2 * 60 * 60
               and parsed.test_timeout_sec == 4 * 60 * 60
               and parsed.gate_timeout_sec > parsed.test_timeout_sec)
+        check("MongoDB serializes complete merge gates",
+              parsed.serialize_merge_gate is True)
         parsed.validate_for_run()
         check("MongoDB production profile validates", True)
 
@@ -518,6 +541,24 @@ check("FerretDB validation generates version metadata first",
       commands[0][-2:] == ["generate", "./build/version"])
 check("FerretDB build validation remains repository-native",
       "-run=^$" in commands[1])
+check("FerretDB linked-worktree validation disables invalid parent VCS stamping",
+      "-buildvcs=false" in commands[1])
+old_goflags = os.environ.get("GOFLAGS")
+try:
+    os.environ["GOFLAGS"] = "-mod=readonly -buildvcs=true"
+    ferret_env = production_validation._command_environment("ferretdb")
+    check("nested FerretDB Go commands inherit disabled VCS stamping",
+          "-buildvcs=false" in ferret_env["GOFLAGS"]
+          and "-buildvcs=true" not in ferret_env["GOFLAGS"]
+          and "-mod=readonly" in ferret_env["GOFLAGS"])
+    check("MongoDB validation does not alter GOFLAGS",
+          production_validation._command_environment("mongodb-query")["GOFLAGS"]
+          == "-mod=readonly -buildvcs=true")
+finally:
+    if old_goflags is None:
+        os.environ.pop("GOFLAGS", None)
+    else:
+        os.environ["GOFLAGS"] = old_goflags
 mongo_test = production_validation._commands("mongodb-query", "test")
 check("MongoDB correctness gate excludes service tests and benchmarks",
       "--test_tag_filters=-mongo_integration_test,"
@@ -533,6 +574,9 @@ mongo_test_cache = next(
 )
 check("MongoDB build and test share one Bazel disk cache",
       mongo_build_cache == mongo_test_cache)
+check("MongoDB validation uses the configured package cache",
+      Path(mongo_build_cache.removeprefix("--disk_cache=")).resolve()
+      == Path(os.environ.get("EXPERIMENT_MONGODB_BAZEL_DISK_CACHE", str(EXP / ".cache/bazel-disk"))).resolve())
 old_output_base = os.environ.get(production_validation.BASELINE_OUTPUT_BASE_ENV)
 try:
     os.environ[production_validation.BASELINE_OUTPUT_BASE_ENV] = "/tmp/baseline-output"

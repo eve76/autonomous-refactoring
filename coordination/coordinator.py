@@ -13,6 +13,7 @@ termination path that increments the stagnation counter.
 
 import hashlib
 import json
+import math
 import os
 import posixpath
 import shutil
@@ -80,6 +81,29 @@ _SAFE_SUBSCRIPTION_SWITCH_REASONS = frozenset({
     "wall_timeout",
 })
 
+# Exact ``writing/dynamic_experiment`` pricing_snapshot() at schema 9.
+# Keep this immutable: the legacy fingerprint identifies historical runs, so
+# adding later transport models (for example Claude Opus 5) must not alter it.
+_LEGACY_DYNAMIC_PRICING_SNAPSHOT = {
+    "date": "2026-08-13",
+    "currencies": ["USD", "CNY"],
+    "unit": "per_million_tokens",
+    "sources": {
+        "anthropic": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "deepseek": "https://api-docs.deepseek.com/quick_start/pricing",
+    },
+    "models": {
+        "anthropic:claude-haiku-4-5": {"provider": "anthropic", "model": "claude-haiku-4-5", "input_usd_per_mtok": 1.0, "cache_read_usd_per_mtok": 0.1, "output_usd_per_mtok": 5.0, "cache_write_5m_usd_per_mtok": 1.25, "cache_write_1h_usd_per_mtok": 2.0, "input_cny_per_mtok": None, "cache_read_cny_per_mtok": None, "output_cny_per_mtok": None, "cache_write_5m_cny_per_mtok": None, "cache_write_1h_cny_per_mtok": None},
+        "anthropic:claude-opus-4-5": {"provider": "anthropic", "model": "claude-opus-4-5", "input_usd_per_mtok": 5.0, "cache_read_usd_per_mtok": 0.5, "output_usd_per_mtok": 25.0, "cache_write_5m_usd_per_mtok": 6.25, "cache_write_1h_usd_per_mtok": 10.0, "input_cny_per_mtok": None, "cache_read_cny_per_mtok": None, "output_cny_per_mtok": None, "cache_write_5m_cny_per_mtok": None, "cache_write_1h_cny_per_mtok": None},
+        "anthropic:claude-opus-4-6": {"provider": "anthropic", "model": "claude-opus-4-6", "input_usd_per_mtok": 5.0, "cache_read_usd_per_mtok": 0.5, "output_usd_per_mtok": 25.0, "cache_write_5m_usd_per_mtok": 6.25, "cache_write_1h_usd_per_mtok": 10.0, "input_cny_per_mtok": None, "cache_read_cny_per_mtok": None, "output_cny_per_mtok": None, "cache_write_5m_cny_per_mtok": None, "cache_write_1h_cny_per_mtok": None},
+        "anthropic:claude-opus-4-7": {"provider": "anthropic", "model": "claude-opus-4-7", "input_usd_per_mtok": 5.0, "cache_read_usd_per_mtok": 0.5, "output_usd_per_mtok": 25.0, "cache_write_5m_usd_per_mtok": 6.25, "cache_write_1h_usd_per_mtok": 10.0, "input_cny_per_mtok": None, "cache_read_cny_per_mtok": None, "output_cny_per_mtok": None, "cache_write_5m_cny_per_mtok": None, "cache_write_1h_cny_per_mtok": None},
+        "anthropic:claude-sonnet-4-5": {"provider": "anthropic", "model": "claude-sonnet-4-5", "input_usd_per_mtok": 3.0, "cache_read_usd_per_mtok": 0.3, "output_usd_per_mtok": 15.0, "cache_write_5m_usd_per_mtok": 3.75, "cache_write_1h_usd_per_mtok": 6.0, "input_cny_per_mtok": None, "cache_read_cny_per_mtok": None, "output_cny_per_mtok": None, "cache_write_5m_cny_per_mtok": None, "cache_write_1h_cny_per_mtok": None},
+        "anthropic:claude-sonnet-4-6": {"provider": "anthropic", "model": "claude-sonnet-4-6", "input_usd_per_mtok": 3.0, "cache_read_usd_per_mtok": 0.3, "output_usd_per_mtok": 15.0, "cache_write_5m_usd_per_mtok": 3.75, "cache_write_1h_usd_per_mtok": 6.0, "input_cny_per_mtok": None, "cache_read_cny_per_mtok": None, "output_cny_per_mtok": None, "cache_write_5m_cny_per_mtok": None, "cache_write_1h_cny_per_mtok": None},
+        "deepseek:deepseek-v4-flash": {"provider": "deepseek", "model": "deepseek-v4-flash", "input_usd_per_mtok": 0.14, "cache_read_usd_per_mtok": 0.0028, "output_usd_per_mtok": 0.28, "cache_write_5m_usd_per_mtok": 0.14, "cache_write_1h_usd_per_mtok": 0.14, "input_cny_per_mtok": 1.0, "cache_read_cny_per_mtok": 0.02, "output_cny_per_mtok": 2.0, "cache_write_5m_cny_per_mtok": 1.0, "cache_write_1h_cny_per_mtok": 1.0},
+        "deepseek:deepseek-v4-pro": {"provider": "deepseek", "model": "deepseek-v4-pro", "input_usd_per_mtok": 0.435, "cache_read_usd_per_mtok": 0.003625, "output_usd_per_mtok": 0.87, "cache_write_5m_usd_per_mtok": 0.435, "cache_write_1h_usd_per_mtok": 0.435, "input_cny_per_mtok": 3.0, "cache_read_cny_per_mtok": 0.025, "output_cny_per_mtok": 6.0, "cache_write_5m_cny_per_mtok": 3.0, "cache_write_1h_cny_per_mtok": 3.0},
+    },
+}
+
 
 class Coordinator:
     def __init__(self, cfg: Config, orchestrator=None):
@@ -120,8 +144,8 @@ class Coordinator:
         self.budget_dispatch_closed: bool = False
         self.budget_trigger: str = ""
         self.budget_usage_at_close: dict = {}
-        # A subscription limit closes dispatch immediately but, like token
-        # ceilings, lets already-running workers finish before shutdown.
+        # A subscription limit closes dispatch immediately but lets existing
+        # workers and detached merge gates settle before a resumable stop.
         self.subscription_quota_closed: bool = False
 
         self.orchestrator = orchestrator if orchestrator is not None else Orchestrator(cfg)
@@ -144,6 +168,7 @@ class Coordinator:
         self.terminating_analysts: set[str] = set()
         # Throttles the orchestrator's stuck-agent evaluation per agent.
         self.last_stuck_eval: dict[str, float] = {}
+        self.pending_programmer_skips: dict[str, tuple[str, str]] = {}
 
         self.started_at: float = time.time()
         self.history = PenaltyHistory(
@@ -181,6 +206,7 @@ class Coordinator:
                     self.cfg.run_results_path / self.cfg.orchestrator_usage_filename,
                     self.cfg.run_results_path / self.cfg.orchestrator_raw_responses_filename,
                     self.cfg.run_results_path / self.cfg.token_usage_filename,
+                    self.cfg.dynamic_baseline_state_path,
                 )
                 if path.exists()
             ]
@@ -350,6 +376,7 @@ class Coordinator:
             self.budget_dispatch_closed = restored.budget_dispatch_closed
             self.budget_trigger = restored.budget_trigger
             self.budget_usage_at_close = restored.budget_usage_at_close
+            self.state.provider_transitions = list(restored.provider_transitions)
             self.state.baseline_build_status = restored.baseline_build_status
             self.state.baseline_build_elapsed_sec = (
                 restored.baseline_build_elapsed_sec
@@ -403,9 +430,50 @@ class Coordinator:
         # it on the immutable baseline before any paid model dispatch, and
         # fail fast if the repository cannot build in this environment.
         self._prewarm_baseline_build(restored)
+        self._initialize_dynamic_baseline()
 
         self.programmer_pool = ThreadPoolExecutor(max_workers=self.cfg.num_programmers)
         self.analyst_pool = ThreadPoolExecutor(max_workers=self.cfg.num_analysts)
+
+    def _initialize_dynamic_baseline(self) -> None:
+        """Collect the run's first rolling dynamic baseline before dispatch."""
+        if self.cfg.dynamic_mode == "off":
+            return
+        from dynamic_metrics.runner import DynamicBenchmarkRunner
+
+        dynamic_config = {
+            "dynamic_mode": self.cfg.dynamic_mode,
+            "dynamic_repetitions": self.cfg.dynamic_repetitions,
+            "dynamic_max_cv": self.cfg.dynamic_max_cv,
+            "dynamic_tolerance": self.cfg.dynamic_tolerance,
+            "dynamic_weights": self.cfg.dynamic_weights,
+            "dynamic_ferretdb_url_env": self.cfg.dynamic_ferretdb_url_env,
+            "dynamic_bazel_binary": self.cfg.dynamic_bazel_binary,
+            "dynamic_timeout_sec": self.cfg.dynamic_timeout_sec,
+            "production_profile": self.cfg.production_profile,
+            "dynamic_baseline_state_path": str(
+                self.cfg.dynamic_baseline_state_path
+            ),
+        }
+        result = DynamicBenchmarkRunner(dynamic_config).initialize_baseline(
+            self.cfg.repo_root,
+            self.cfg.dynamic_initial_baseline_artifact_path,
+            subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=str(self.cfg.repo_root),
+                check=True, capture_output=True, text=True,
+            ).stdout.strip(),
+        )
+        if not result.available:
+            message = f"dynamic baseline unavailable: {result.reason}"
+            if self.cfg.dynamic_mode == "enforce":
+                raise RuntimeError(message)
+            print(f"[coordinator] warning: {message}")
+            return
+        action = "reused" if result.reused else "measured"
+        print(
+            f"[coordinator] dynamic baseline {action} for "
+            f"{result.commit[:10]} with {self.cfg.dynamic_repetitions} repetitions"
+        )
 
     def _measure(self) -> tuple[float, dict, dict]:
         """Measure total penalty, per-metric penalty split, and the metric
@@ -573,6 +641,7 @@ class Coordinator:
             self.programmer_pool.shutdown(wait=True, cancel_futures=True)
         if self.analyst_pool is not None:
             self.analyst_pool.shutdown(wait=True, cancel_futures=True)
+        self._recover_active_gate_merges()
         for wt in (*self.programmer_worktrees.values(), *self.analyst_worktrees.values()):
             try:
                 remove_worktree(self.cfg.repo_root, wt)
@@ -716,6 +785,24 @@ class Coordinator:
         reduction = self.baseline_penalty - self.current_penalty
         pct = (reduction / self.baseline_penalty * 100.0) if self.baseline_penalty else 0.0
         merges = self.history.merge_count()
+        dynamic_attempts = []
+        for record in gate_attempts.load(
+            self.cfg.run_results_path / self.cfg.gate_attempts_filename
+        ):
+            dynamic = record.get("dynamic")
+            if isinstance(dynamic, dict):
+                # The gate record stores only the env-var name/configured
+                # artifact path; keep the run summary similarly non-secret.
+                dynamic_attempts.append({
+                    "issue_id": record.get("issue_id", ""),
+                    "outcome": record.get("outcome", ""),
+                    "mode": dynamic.get("mode", "off"),
+                    "available": bool(dynamic.get("available", False)),
+                    "comparable": bool(dynamic.get("comparable", False)),
+                    "penalty": dynamic.get("penalty", 0.0),
+                    "artifact_dir": dynamic.get("artifact_dir", ""),
+                    "reason": dynamic.get("reason", ""),
+                })
         token_summary = build_token_artifacts(
             agent_log_dir=self.cfg.agent_log_dir,
             orchestrator_log=(
@@ -769,6 +856,16 @@ class Coordinator:
             "total_reduction": round(reduction, 4),
             "reduction_pct": round(pct, 2),
             "merges": merges,
+            "dynamic_benchmarks": {
+                "mode": self.cfg.dynamic_mode,
+                "repetitions": self.cfg.dynamic_repetitions,
+                "aggregation": "arithmetic_mean",
+                "attempts": dynamic_attempts,
+                "artifact_root": str(self.cfg.run_results_path / "benchmarks"),
+                "rolling_baseline_state": str(
+                    self.cfg.dynamic_baseline_state_path
+                ),
+            },
             "stagnation_counter": self.stagnation.counter,
             "baseline_build": {
                 "enabled": self.cfg.prewarm_build_cache,
@@ -897,17 +994,25 @@ class Coordinator:
                 "max_run_cost_usd": self.cfg.max_run_cost_usd,
                 "max_run_cost_cny": self.cfg.max_run_cost_cny,
                 "api_provider": self.cfg.api_provider,
+                "subscription_type": self.cfg.subscription_type or None,
+                "claude_cli_version": self.cfg.claude_cli_version or None,
                 "api_base_url": self._safe_api_base_url(
                     self.cfg.effective_api_base_url
                 ),
                 "api_key_env": self.cfg.effective_api_key_env,
-                "subscription_type": self.cfg.subscription_type or None,
-                "claude_cli_version": self.cfg.claude_cli_version or None,
                 "orchestrator_model": self.cfg.orchestrator_model,
                 "agent_model": self.cfg.agent_model,
                 "deepseek_effort": self.cfg.deepseek_effort,
                 "thresholds": self.cfg.thresholds,
                 "weights": self.cfg.weights,
+                "dynamic_mode": self.cfg.dynamic_mode,
+                "dynamic_repetitions": self.cfg.dynamic_repetitions,
+                "dynamic_max_cv": self.cfg.dynamic_max_cv,
+                "dynamic_tolerance": self.cfg.dynamic_tolerance,
+                "dynamic_weights": self.cfg.dynamic_weights,
+                "dynamic_timeout_sec": self.cfg.dynamic_timeout_sec,
+                # This is a name only; never add the environment value.
+                "dynamic_ferretdb_url_env": self.cfg.dynamic_ferretdb_url_env,
                 "min_merge_gain": self.cfg.min_merge_gain,
                 "stagnation_limit": self.cfg.stagnation_limit,
                 "programmer_timeout_sec": self.cfg.programmer_timeout_sec,
@@ -974,8 +1079,7 @@ class Coordinator:
             f"cache-read={token_totals['cache_read_input_tokens']}), "
             f"output={token_totals['output_tokens']}, "
             f"total={token_totals['total_tokens']}; "
-            f"{'API-equivalent' if self.cfg.api_provider == 'subscription' else 'effective'} "
-            f"cost=${token_totals['effective_cost_usd']:.6f}; "
+            f"effective cost=${token_totals['effective_cost_usd']:.6f}; "
             f"DeepSeek cost=¥{token_totals['effective_cost_cny']:.6f}; "
             f"usage coverage={token_coverage['records_with_usage']}/"
             f"{token_coverage['records']}\n"
@@ -1020,6 +1124,14 @@ class Coordinator:
             self.backlog.persist()
 
     def _apply_message(self, msg: mq.Message) -> None:
+        if msg.kind in (mq.ADD_ISSUES, mq.ANALYST_FINISHED):
+            session = self.analyst_sessions.get(msg.sender)
+            dispatch_id = msg.payload.get("dispatch_id")
+            if session is not None and (
+                (dispatch_id is not None and dispatch_id != session.dispatch_id)
+                or session.aborted
+            ):
+                return
         if msg.kind == mq.ADD_ISSUES:
             added = 0
             for raw in msg.payload.get("issues", []):
@@ -1052,7 +1164,7 @@ class Coordinator:
                     added += 1
             if added:
                 self.empty_analyst_scans = 0
-            else:
+            elif msg.payload.get("review_completed", False):
                 self.empty_analyst_scans += 1
             return
 
@@ -1061,6 +1173,17 @@ class Coordinator:
             return
 
         if msg.kind == mq.MARK_SKIPPED:
+            self._recover_active_gate_merges()
+            item = self.backlog.snapshot().items.get(msg.payload["issue_id"])
+            if (item is None or item.status != IN_PROGRESS
+                    or item.assigned_to != msg.sender):
+                return
+            session = self.programmer_sessions.get(msg.sender)
+            if session is not None and session.gate_active():
+                self.pending_programmer_skips[msg.payload["issue_id"]] = (
+                    msg.sender, msg.payload.get("reason", ""),
+                )
+                return
             self.backlog.mark_skipped(
                 msg.payload["issue_id"],
                 msg.payload.get("reason", ""),
@@ -1072,10 +1195,10 @@ class Coordinator:
             return
 
         if msg.kind in (mq.PROGRAMMER_FINISHED, mq.ANALYST_FINISHED):
-            if bool(msg.payload.get("subscription_quota_exhausted")):
-                # Leave unresolved programmer work retryable and preserve all
-                # run state. `--resume` can continue after the shared Claude
-                # subscription window resets.
+            quota_exhausted = bool(msg.payload.get("subscription_quota_exhausted"))
+            if quota_exhausted:
+                # Do not dispatch more Claude calls. Existing gate processes may
+                # still have durable merge evidence to reconcile.
                 self.subscription_quota_closed = True
                 print(
                     f"[coordinator] {msg.sender} reached the Claude Code "
@@ -1083,10 +1206,7 @@ class Coordinator:
                 )
             # Sessions the coordination layer killed never post these, so
             # a non-zero code here means the CLI itself died.
-            if (
-                int(msg.payload.get("returncode", 0)) != 0
-                and not bool(msg.payload.get("subscription_quota_exhausted"))
-            ):
+            if int(msg.payload.get("returncode", 0)) != 0 and not quota_exhausted:
                 self.agent_crashes += 1
                 print(
                     f"[coordinator] {msg.sender} exited "
@@ -1095,24 +1215,9 @@ class Coordinator:
             if msg.kind == mq.PROGRAMMER_FINISHED:
                 # A crash, context exhaustion, or malformed/missing RESULT
                 # line must not strand assignments in IN_PROGRESS forever.
-                session = self.programmer_sessions.get(msg.sender)
-                if (
-                    session is not None
-                    and not bool(msg.payload.get("subscription_quota_exhausted"))
-                    and not (
-                        self.subscription_quota_closed
-                        and session.gate_active()
-                    )
-                ):
-                    snapshot = self.backlog.snapshot()
-                    for iid in session.assigned_issues:
-                        item = snapshot.items.get(iid)
-                        if (
-                            item is not None
-                            and item.status == IN_PROGRESS
-                            and item.assigned_to == msg.sender
-                        ):
-                            self.backlog.return_to_todo(iid)
+                self._recover_active_gate_merges()
+                if not quota_exhausted:
+                    self._release_programmer_assignments(msg.sender)
             else:
                 reviewed = self.analyst_lead_inflight.pop(msg.sender, set())
                 if (
@@ -1142,7 +1247,9 @@ class Coordinator:
             for item in snapshot.items.values()
         ):
             return
-        if self.analyst_futures:
+        if self.analyst_futures or self.programmer_futures or not self.queue.empty():
+            return
+        if any(session.gate_active() for session in self.programmer_sessions.values()):
             return
         if self._has_unseen_local_leads():
             return
@@ -1218,6 +1325,7 @@ class Coordinator:
             not self.programmer_futures
             and not self.analyst_futures
             and self.queue.empty()
+            and not any(session.gate_active() for session in self.programmer_sessions.values())
         ):
             self.stop_reason = (
                 f"cost_budget_{self.budget_trigger.removeprefix('cost_')}"
@@ -1229,18 +1337,18 @@ class Coordinator:
     def _optimization_fingerprint_payload(self) -> dict:
         """Return the complete resume identity, including model transport."""
         return {
-            # Schema 8 also binds production validation, gate scheduling, and
-            # pricing. Refuse cross-version
+            # Schema 6 also binds production validation and pricing. Refuse cross-version
             # resume rather than silently changing build/test or tool scope.
-            "schema": 8,
+            "schema": 12,
             "repo_root": str(self.cfg.repo_root.resolve()),
             "production_profile": self.cfg.production_profile,
             "target_subdir": self.cfg.target_subdir,
             "sparse_worktrees": self.cfg.sparse_worktrees,
+            "num_analysts": self.cfg.num_analysts,
+            "num_programmers": self.cfg.num_programmers,
             "language": self.cfg.lizard_language,
             "build_cmd": self.cfg.build_cmd,
             "test_cmd": self.cfg.test_cmd,
-            "serialize_merge_gate": self.cfg.serialize_merge_gate,
             "lizard_binary": self.cfg.lizard_binary,
             "gocognit_binary": self.cfg.gocognit_binary,
             "duplo_binary": self.cfg.duplo_binary,
@@ -1255,11 +1363,33 @@ class Coordinator:
             ),
             "thresholds": self.cfg.thresholds,
             "weights": self.cfg.weights,
+            "dynamic_mode": self.cfg.dynamic_mode,
+            "dynamic_repetitions": self.cfg.dynamic_repetitions,
+            "dynamic_max_cv": self.cfg.dynamic_max_cv,
+            "dynamic_tolerance": self.cfg.dynamic_tolerance,
+            "dynamic_weights": self.cfg.dynamic_weights,
+            "dynamic_timeout_sec": self.cfg.dynamic_timeout_sec,
+            "dynamic_ferretdb_url_env": self.cfg.dynamic_ferretdb_url_env,
+            "dynamic_bazel_binary": self.cfg.dynamic_bazel_binary,
+            "serialize_merge_gate": self.cfg.serialize_merge_gate,
             "exclude_dirs": list(self.cfg.exclude_dirs),
+            "min_merge_gain": self.cfg.min_merge_gain,
+            "stagnation_limit": self.cfg.stagnation_limit,
+            "programmer_timeout_sec": self.cfg.programmer_timeout_sec,
+            "analyst_timeout_sec": self.cfg.analyst_timeout_sec,
+            "issue_timeout_sec": self.cfg.issue_timeout_sec,
+            "stuck_eval_interval_sec": self.cfg.stuck_eval_interval_sec,
+            "empty_scan_limit": self.cfg.empty_scan_limit,
+            "backlog_drain_interval_sec": self.cfg.backlog_drain_interval_sec,
+            "max_gate_attempts_per_issue": self.cfg.max_gate_attempts_per_issue,
+            "max_issue_dispatches": self.cfg.max_issue_dispatches,
             "orchestrator_backlog_top_k": (
                 self.cfg.orchestrator_backlog_top_k
             ),
             "analyst_lead_page_size": self.cfg.analyst_lead_page_size,
+            "orchestrator_no_progress_limit": (
+                self.cfg.orchestrator_no_progress_limit
+            ),
             "max_run_input_tokens": self.cfg.max_run_input_tokens,
             "max_run_output_tokens": self.cfg.max_run_output_tokens,
             "max_run_cost_usd": self.cfg.max_run_cost_usd,
@@ -1269,8 +1399,13 @@ class Coordinator:
             "claude_cli_version": self.cfg.claude_cli_version,
             "orchestrator_model": self.cfg.orchestrator_model,
             "agent_model": self.cfg.agent_model,
+            "claude_cli": self.cfg.claude_cli,
+            "deepseek_effort": self.cfg.deepseek_effort,
+            "agent_allowed_tools": list(self.cfg.agent_allowed_tools),
+            "agent_bare_mode": self.cfg.agent_bare_mode,
             "pricing_snapshot": pricing_snapshot(),
         }
+
     @staticmethod
     def _hash_fingerprint_payload(payload: dict) -> str:
         encoded = json.dumps(
@@ -1279,27 +1414,72 @@ class Coordinator:
         return hashlib.sha256(encoded).hexdigest()
 
     def _optimization_fingerprint(self) -> str:
-        """Identify settings that affect the run, including its transport."""
+        """Identify all settings that affect the run, including transport."""
         return self._hash_fingerprint_payload(
             self._optimization_fingerprint_payload()
         )
 
     def _optimization_core_fingerprint(self) -> str:
-        """Identify every run setting except the model transport identity."""
+        """Identify all run settings except the model transport identity."""
         payload = self._optimization_fingerprint_payload()
         payload["schema"] = "transport-neutral-v1"
         for field in (
-            "api_provider",
-            "subscription_type",
-            "claude_cli_version",
-            "orchestrator_model",
-            "agent_model",
+            "api_provider", "subscription_type", "claude_cli_version",
+            "orchestrator_model", "agent_model",
         ):
             payload.pop(field)
         return self._hash_fingerprint_payload(payload)
 
+    def _legacy_dynamic_schema9_fingerprint(self) -> str:
+        """Recompute the exact pre-unification dynamic resume identity.
+
+        Schema-9 states predate transport-neutral fingerprints.  They remain
+        resumable only with their original provider and models; a transport
+        switch has no safe identity to compare against.
+        """
+        payload = {
+            "schema": 9,
+            "repo_root": str(self.cfg.repo_root.resolve()),
+            "production_profile": self.cfg.production_profile,
+            "target_subdir": self.cfg.target_subdir,
+            "sparse_worktrees": self.cfg.sparse_worktrees,
+            "language": self.cfg.lizard_language,
+            "build_cmd": self.cfg.build_cmd,
+            "test_cmd": self.cfg.test_cmd,
+            "lizard_binary": self.cfg.lizard_binary,
+            "gocognit_binary": self.cfg.gocognit_binary,
+            "duplo_binary": self.cfg.duplo_binary,
+            "duplo_min_block_lines": self.cfg.duplo_min_block_lines,
+            "dupl_binary": self.cfg.dupl_binary,
+            "dupl_threshold_tokens": self.cfg.dupl_threshold_tokens,
+            "gate_allowed_untracked_paths": list(self.cfg.gate_allowed_untracked_paths),
+            "repo_allowed_untracked_paths": list(self.cfg.repo_allowed_untracked_paths),
+            "thresholds": self.cfg.thresholds,
+            "weights": self.cfg.weights,
+            "dynamic_mode": self.cfg.dynamic_mode,
+            "dynamic_repetitions": self.cfg.dynamic_repetitions,
+            "dynamic_max_cv": self.cfg.dynamic_max_cv,
+            "dynamic_tolerance": self.cfg.dynamic_tolerance,
+            "dynamic_weights": self.cfg.dynamic_weights,
+            "dynamic_timeout_sec": self.cfg.dynamic_timeout_sec,
+            "dynamic_ferretdb_url_env": self.cfg.dynamic_ferretdb_url_env,
+            "dynamic_bazel_binary": self.cfg.dynamic_bazel_binary,
+            "exclude_dirs": list(self.cfg.exclude_dirs),
+            "orchestrator_backlog_top_k": self.cfg.orchestrator_backlog_top_k,
+            "analyst_lead_page_size": self.cfg.analyst_lead_page_size,
+            "max_run_input_tokens": self.cfg.max_run_input_tokens,
+            "max_run_output_tokens": self.cfg.max_run_output_tokens,
+            "max_run_cost_usd": self.cfg.max_run_cost_usd,
+            "max_run_cost_cny": self.cfg.max_run_cost_cny,
+            "api_provider": self.cfg.api_provider,
+            "orchestrator_model": self.cfg.orchestrator_model,
+            "agent_model": self.cfg.agent_model,
+            "pricing_snapshot": _LEGACY_DYNAMIC_PRICING_SNAPSHOT,
+        }
+        return self._hash_fingerprint_payload(payload)
+
     def _validate_resume_configuration(self, restored: RunState) -> bool:
-        """Validate strict resume, or one safe subscription -> OR transition."""
+        """Validate strict resume, or safe subscription -> OpenRouter resume."""
         provider_switched = (
             restored.api_provider == "subscription"
             and self.cfg.api_provider == "openrouter"
@@ -1316,19 +1496,16 @@ class Coordinator:
                     "cannot switch a legacy subscription run to OpenRouter "
                     "without a transport-neutral optimization fingerprint"
                 )
-            if (
-                restored.optimization_core_fingerprint
-                != self._optimization_core_fingerprint()
-            ):
+            if (restored.optimization_core_fingerprint
+                    != self._optimization_core_fingerprint()):
                 raise RuntimeError(
                     "cannot switch subscription to OpenRouter after core "
                     "experiment configuration changed"
                 )
             for field in ("orchestrator_model", "agent_model"):
                 previous = getattr(restored, field, "")
-                expected = f"anthropic/{previous}"
                 current = getattr(self.cfg, field)
-                if not previous or current != expected:
+                if not previous or current != f"anthropic/{previous}":
                     raise RuntimeError(
                         "cannot switch subscription to OpenRouter with a "
                         f"non-equivalent {field}: {previous!r} -> {current!r}"
@@ -1346,11 +1523,17 @@ class Coordinator:
                     f"cannot resume with a different {field}: "
                     f"{previous!r} -> {current!r}"
                 )
-        fingerprint = self._optimization_fingerprint()
-        if (
-            restored.optimization_fingerprint
-            and restored.optimization_fingerprint != fingerprint
-        ):
+        fingerprint_matches = (
+            not restored.optimization_fingerprint
+            or restored.optimization_fingerprint == self._optimization_fingerprint()
+        )
+        legacy_dynamic_matches = (
+            bool(restored.optimization_fingerprint)
+            and not restored.optimization_core_fingerprint
+            and restored.optimization_fingerprint
+            == self._legacy_dynamic_schema9_fingerprint()
+        )
+        if not fingerprint_matches and not legacy_dynamic_matches:
             raise RuntimeError(
                 "cannot resume after token-optimization configuration "
                 "changed; use a new --run-id"
@@ -1484,38 +1667,52 @@ class Coordinator:
         issue_id = msg.payload.get("issue_id", "")
         snapshot = self.backlog.snapshot()
         item = snapshot.items.get(issue_id)
-        if (
-            item is None
-            or item.status != IN_PROGRESS
-            or item.assigned_to != msg.sender
-        ):
-            print(
-                f"[coordinator] ignored unassigned merge report from "
-                f"{msg.sender} for {issue_id!r}"
-            )
+        if item is None:
             return
 
         before = float(msg.payload["penalty_before"])
         after = float(msg.payload["penalty_after"])
-        if not self._gate_confirms_merge(msg.sender, issue_id, before, after):
+        records = gate_attempts.load(
+            self.cfg.run_results_path / self.cfg.gate_attempts_filename
+        )
+        record = self._matching_gate_merge(
+            records, msg.sender, issue_id, before, after,
+            key=msg.payload.get("gate_key"),
+        )
+        if record is None:
             print(
                 f"[coordinator] ignored unverified merge report from "
                 f"{msg.sender} for {issue_id}"
             )
             return
+        key = self._gate_merge_key(record)
+        accounted = self._recorded_gate_merges(records)
+        if key in accounted:
+            return
+
+        before = float(record["penalty_before"])
+        after = float(record["penalty_after"])
 
         gate_reduction = before - after
 
         # The stagnation criterion is defined on the penalty reduction
         # the merge itself achieved, so it uses the gate's own delta.
-        self.stagnation.record_merge(gate_reduction)
+        # Late gate results must occupy their original position relative to
+        # merges and hard timeouts, rather than resetting a newer timeout.
+        self.stagnation.counter = self._stagnation_after_merge(
+            record, records, accounted,
+        )
 
         measured, breakdown, stats = self._measure()
         self.current_penalty = measured
         self.metric_breakdown = format_breakdown(breakdown)
         self.metric_stats = stats
-        self.state.merges += 1
         self.backlog.mark_done(issue_id)
+        self.pending_programmer_skips.pop(issue_id, None)
+        session = self.programmer_sessions.get(msg.sender)
+        if (session is not None and issue_id in session.assigned_issues
+                and item.assigned_to == msg.sender and item.status == IN_PROGRESS):
+            session.reset_timeout_clock()
         self.empty_analyst_scans = 0
 
         self.history.record(
@@ -1526,9 +1723,15 @@ class Coordinator:
             gate_penalty_before=before,
             gate_penalty_after=after,
             gate_reduction=round(gate_reduction, 4),
+            gate_key=key,
+            commit_hash=record.get("commit_hash"),
+            gate_timestamp=record.get("timestamp"),
             stagnation_counter=self.stagnation.counter,
             breakdown=breakdown,
+            dynamic=record.get("dynamic"),
         )
+        self.state.merges = self.history.merge_count()
+        self.backlog.persist()
         self._save_state()
         print(
             f"[coordinator] merge by {msg.sender} "
@@ -1545,91 +1748,214 @@ class Coordinator:
         after: float,
     ) -> bool:
         """Cross-check an LLM RESULT line against the gate's own record."""
-        records = gate_attempts.load(
+        return self._matching_gate_merge(gate_attempts.load(
             self.cfg.run_results_path / self.cfg.gate_attempts_filename
-        )
+        ), agent, issue_id, before, after) is not None
+
+    @staticmethod
+    def _gate_merge_key(record: dict) -> str:
+        if record.get("commit_hash"):
+            return f"commit:{record['commit_hash']}"
+        # Older gate fixtures/logs did not include a commit hash.
+        identity = {k: record.get(k) for k in (
+            "timestamp", "agent", "issue_id", "penalty_before", "penalty_after",
+        )}
+        return "legacy:" + hashlib.sha256(
+            json.dumps(identity, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+
+    @classmethod
+    def _matching_gate_merge(
+        cls, records: list[dict], agent: str, issue_id: str,
+        before: float, after: float, key: Optional[str] = None,
+    ) -> Optional[dict]:
+        if not math.isfinite(before) or not math.isfinite(after):
+            return None
         for record in reversed(records):
-            if record.get("agent") != agent:
+            if (record.get("agent"), record.get("issue_id"), record.get("outcome")) != (
+                agent, issue_id, gate_attempts.MERGED,
+            ):
                 continue
-            if record.get("issue_id") != issue_id:
-                continue
-            if record.get("outcome") != gate_attempts.MERGED:
+            if key is not None and cls._gate_merge_key(record) != key:
                 continue
             try:
-                same_before = abs(float(record["penalty_before"]) - before) <= 0.05
-                same_after = abs(float(record["penalty_after"]) - after) <= 0.05
+                if (abs(float(record["penalty_before"]) - before) <= 0.05
+                        and abs(float(record["penalty_after"]) - after) <= 0.05):
+                    return record
             except (KeyError, TypeError, ValueError):
-                return False
-            return same_before and same_after
-        return False
+                continue
+        return None
+
+    def _recorded_gate_merges(self, records: list[dict]) -> dict[str, dict]:
+        """Recover the idempotency ledger from history, including old runs."""
+        accounted = {
+            e["gate_key"]: e for e in self.history.events
+            if e.get("event") == ph.MERGE and e.get("gate_key")
+        }
+        for event in self.history.events:
+            if event.get("event") != ph.MERGE or event.get("gate_key"):
+                continue
+            try:
+                record = self._matching_gate_merge(
+                    [r for r in records if self._gate_merge_key(r) not in accounted],
+                    event.get("agent", ""), event.get("issue_id", ""),
+                    float(event["gate_penalty_before"]),
+                    float(event["gate_penalty_after"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            if record is not None:
+                accounted[self._gate_merge_key(record)] = event
+        return accounted
+
+    def _stagnation_after_merge(
+        self, record: dict, records: list[dict], accounted: dict[str, dict],
+    ) -> int:
+        matched = {
+            id(accounted[self._gate_merge_key(r)]): r for r in records
+            if self._gate_merge_key(r) in accounted
+        }
+        ordered = []
+        for event in self.history.events:
+            if event.get("event") not in (ph.MERGE, ph.TIMEOUT_KILL):
+                continue
+            gate = matched.get(id(event), {})
+            timestamp = gate.get("timestamp") or event.get("gate_timestamp")
+            when = float(timestamp or (
+                self.history.started_at + event.get("elapsed_sec", 0.0)
+            ))
+            gain = (
+                float(gate["penalty_before"]) - float(gate["penalty_after"])
+                if gate else event.get("gate_reduction")
+            )
+            if gain is None and event.get("event") == ph.MERGE:
+                gain = float(event["gate_penalty_before"]) - float(event["gate_penalty_after"])
+            ordered.append((when, event["event"], gain))
+        ordered.append((float(record.get("timestamp") or time.time()), ph.MERGE,
+                        float(record["penalty_before"]) - float(record["penalty_after"])))
+        tracker = StagnationTracker(self.cfg.min_merge_gain, self.cfg.stagnation_limit)
+        for _, kind, gain in sorted(ordered, key=lambda e: e[0]):
+            if kind == ph.MERGE:
+                tracker.record_merge(float(gain))
+            else:
+                tracker.record_timeout()
+        return tracker.counter
+
+    def _gate_dynamic_record(self, agent: str, issue_id: str, before: float, after: float) -> dict | None:
+        """Return the safe dynamic attachment for a verified merge record."""
+        for record in reversed(gate_attempts.load(
+            self.cfg.run_results_path / self.cfg.gate_attempts_filename
+        )):
+            if (record.get("agent"), record.get("issue_id"), record.get("outcome")) != (agent, issue_id, gate_attempts.MERGED):
+                continue
+            try:
+                if abs(float(record["penalty_before"]) - before) > 0.05 or abs(float(record["penalty_after"]) - after) > 0.05:
+                    continue
+            except (KeyError, TypeError, ValueError):
+                continue
+            dynamic = record.get("dynamic")
+            return dynamic if isinstance(dynamic, dict) else None
+        return None
 
     def _reap_finished_futures(self) -> None:
+        # A worker may finish between the main loop's queue drain and this
+        # check. Consume its terminal messages before releasing/reusing it.
+        if any(future.done() for future in (
+            *self.programmer_futures.values(), *self.analyst_futures.values(),
+        )):
+            self._drain_queue()
         for name in list(self.programmer_futures):
             if self.programmer_futures[name].done():
+                if not self._release_programmer_assignments(name):
+                    continue
                 self.programmer_futures.pop(name, None)
                 self.terminating_programmers.discard(name)
                 self.last_stuck_eval.pop(name, None)
         for name in list(self.analyst_futures):
             if self.analyst_futures[name].done():
+                future = self.analyst_futures[name]
+                if not future.cancelled() and future.exception() is not None:
+                    self.agent_crashes += 1
+                    print(f"[coordinator] {name} dispatch failed: {future.exception()}")
+                # Reset/spawn failures have no ANALYST_FINISHED message.
+                # Their unconfirmed page remains available for another scan.
+                self.analyst_lead_inflight.pop(name, None)
                 self.analyst_futures.pop(name, None)
                 self.terminating_analysts.discard(name)
                 self.last_stuck_eval.pop(name, None)
 
+    def _release_programmer_assignments(self, pid: str) -> bool:
+        """Keep assignments claimed until a detached gate has settled."""
+        session = self.programmer_sessions.get(pid)
+        if session is None:
+            return True
+        if session.gate_active():
+            return False
+        self._recover_active_gate_merges()
+        snapshot = self.backlog.snapshot()
+        dirty = False
+        for iid in session.assigned_issues:
+            skip = self.pending_programmer_skips.pop(iid, None)
+            item = snapshot.items.get(iid)
+            if item is None or item.status != IN_PROGRESS or item.assigned_to != pid:
+                continue
+            if skip is not None and skip[0] == pid:
+                self.backlog.mark_skipped(iid, skip[1])
+            else:
+                self.backlog.return_to_todo(iid)
+            dirty = True
+        if dirty:
+            self.backlog.persist()
+        return True
+
     def _recover_active_gate_merges(self) -> int:
-        """Apply durable gate merges before an agent RESULT is available."""
+        """Account durable successes even after the worker/assignment ended."""
         records = gate_attempts.load(
             self.cfg.run_results_path / self.cfg.gate_attempts_filename
         )
+        accounted = self._recorded_gate_merges(records)
         recovered = 0
-        for pid, session in list(self.programmer_sessions.items()):
-            # Terminating programmers remain eligible: a gate may persist a
-            # successful merge in the narrow window between the pre-kill
-            # reconciliation and process-group termination.
-            if (
-                pid not in self.programmer_futures
-                and not self.subscription_quota_closed
-            ):
+        snapshot = self.backlog.snapshot()
+        restored_backlog = False
+        for record in records:
+            if record.get("outcome") != gate_attempts.MERGED:
                 continue
-            assigned = set(session.assigned_issues)
-            for record in records[session.gate_record_start:]:
-                issue_id = str(record.get("issue_id", ""))
-                if (
-                    issue_id not in assigned
-                    or record.get("agent") != pid
-                    or record.get("outcome") != gate_attempts.MERGED
-                ):
-                    continue
-                item = self.backlog.snapshot().items.get(issue_id)
-                if (
-                    item is None
-                    or item.status != IN_PROGRESS
-                    or item.assigned_to != pid
-                ):
-                    continue
-                try:
-                    before = float(record["penalty_before"])
-                    after = float(record["penalty_after"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                self._apply_merge_result(mq.Message(
-                    sender=pid,
-                    kind=mq.MERGE_RESULT,
-                    payload={
-                        "issue_id": issue_id,
-                        "penalty_before": before,
-                        "penalty_after": after,
-                    },
-                ))
-                if self.backlog.snapshot().items[issue_id].status == DONE:
-                    recovered += 1
-                    print(
-                        f"[coordinator] recovered gate merge for {pid} "
-                        f"({issue_id}) before agent completion"
-                    )
+            key = self._gate_merge_key(record)
+            if key in accounted:
+                # A crash may persist history before backlog/run_state. A
+                # recorded success must not become TODO again on resume.
+                item = snapshot.items.get(str(record.get("issue_id", "")))
+                if item is not None and item.status in (TODO, IN_PROGRESS):
+                    self.backlog.mark_done(item.id)
+                    restored_backlog = True
+                continue
+            issue_id = str(record.get("issue_id", ""))
+            if issue_id not in self.backlog.snapshot().items:
+                continue
+            try:
+                before = float(record["penalty_before"])
+                after = float(record["penalty_after"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not math.isfinite(before) or not math.isfinite(after):
+                continue
+            self._apply_merge_result(mq.Message(
+                sender=str(record.get("agent", "")), kind=mq.MERGE_RESULT,
+                payload={"issue_id": issue_id, "penalty_before": before,
+                         "penalty_after": after, "gate_key": key},
+            ))
+            if self.backlog.snapshot().items[issue_id].status == DONE:
+                accounted[key] = {}
+                recovered += 1
+        if restored_backlog:
+            self.backlog.persist()
+        if self.state.merges != self.history.merge_count():
+            self.state.merges = self.history.merge_count()
+            self._save_state()
         return recovered
 
     def _settle_subscription_quota(self) -> bool:
-        """Wait for detached gates, then release their unresolved work."""
+        """Wait for detached gates, then make unresolved work retryable."""
         if (
             not self.subscription_quota_closed
             or self.programmer_futures
@@ -1639,7 +1965,6 @@ class Coordinator:
             return False
         if any(session.gate_active() for session in self.programmer_sessions.values()):
             return False
-
         dirty = False
         snapshot = self.backlog.snapshot()
         for pid, session in self.programmer_sessions.items():
@@ -1663,7 +1988,10 @@ class Coordinator:
     # -- dispatch ------------------------------------------------------
 
     def _dispatch_if_needed(self) -> None:
-        idle_programmers = self._idle(self.programmer_sessions, self.programmer_futures)
+        idle_programmers = [
+            pid for pid in self._idle(self.programmer_sessions, self.programmer_futures)
+            if not self.programmer_sessions[pid].gate_active()
+        ]
         idle_analysts = self._idle(self.analyst_sessions, self.analyst_futures)
         if not idle_programmers and not idle_analysts:
             return
@@ -1707,6 +2035,7 @@ class Coordinator:
         if (
             self.empty_assignment_decisions
             >= self.cfg.orchestrator_no_progress_limit
+            and not any(session.gate_active() for session in self.programmer_sessions.values())
         ):
             self.stop_reason = "orchestrator_no_progress"
 
@@ -1728,7 +2057,7 @@ class Coordinator:
         if (
             idle_analysts
             and not self.analyst_futures
-            and self.empty_analyst_scans < self.cfg.empty_scan_limit
+            and self._can_dispatch_analysts()
             and (
                 (not has_todo and not has_in_progress)
                 or nearing_stagnation
@@ -1736,6 +2065,13 @@ class Coordinator:
         ):
             return True
         return False
+
+    def _can_dispatch_analysts(self) -> bool:
+        """Unreviewed pages remain actionable even after empty scans."""
+        return (
+            self.empty_analyst_scans < self.cfg.empty_scan_limit
+            or self._has_unseen_local_leads()
+        )
 
     def _apply_dispatch(
         self,
@@ -1777,6 +2113,12 @@ class Coordinator:
             if not specs:
                 continue
             session = self.programmer_sessions[pid]
+            # The worker thread sets its start time after launching Claude.
+            # Clear the prior dispatch's clock before publishing its Future,
+            # so this tick cannot time out the new dispatch using old time.
+            session.started_at = None
+            session.timeout_started_at = None
+            session.validation_at_timeout_start = 0.0
             try:
                 future = self.programmer_pool.submit(session.run, specs)
             except RuntimeError:
@@ -1795,11 +2137,9 @@ class Coordinator:
             dirty = True
 
         for aid in decision.dispatch_analysts:
-            # Do not refill Analyst slots after discovery exhaustion. With
-            # staggered completions, waiting for all in-flight scans while
-            # redispatching each newly idle slot creates an endless rolling
-            # wave and unbounded token use.
-            if self.empty_analyst_scans >= self.cfg.empty_scan_limit:
+            # A finished empty page does not exhaust other unreviewed pages.
+            # Keep the wave barrier so idle slots are not refilled mid-wave.
+            if not self._can_dispatch_analysts():
                 continue
             if analyst_wave_active:
                 continue
@@ -1809,6 +2149,7 @@ class Coordinator:
             focus_metrics = [t.strip() for t in focus.split(",") if t.strip()]
             session = self.analyst_sessions[aid]
             leads = self._reserve_local_leads(aid, focus_metrics)
+            session.prepare_dispatch()
             try:
                 future = self.analyst_pool.submit(
                     session.run, focus_metrics, self.metric_breakdown, leads,
@@ -1945,13 +2286,13 @@ class Coordinator:
             if (
                 aid not in self.analyst_futures
                 or aid in self.terminating_analysts
+                or getattr(self.analyst_futures[aid], "done", lambda: False)()
                 or session.runtime_sec() <= self.cfg.analyst_timeout_sec
             ):
                 continue
             self.terminating_analysts.add(aid)
             session.kill()
             self.analyst_lead_inflight.pop(aid, None)
-            self.empty_analyst_scans += 1
             self.history.record(
                 ph.ANALYST_TIMEOUT,
                 penalty=self.current_penalty,
@@ -2039,12 +2380,14 @@ class Coordinator:
                 and item.assigned_to == pid
             )
         ]
-        for iid in unresolved:
-            self.backlog.return_to_todo(iid)
+        gate_active = session.gate_active()
+        if not gate_active:
+            for iid in unresolved:
+                self.backlog.return_to_todo(iid)
         if hard_timeout and unresolved:
             self.stagnation.record_timeout()
         worktree = self.programmer_worktrees.get(pid)
-        if worktree is not None:
+        if worktree is not None and not gate_active:
             try:
                 reset_worktree(worktree, self.cfg.integration_branch)
             except Exception:

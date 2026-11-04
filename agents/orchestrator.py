@@ -11,9 +11,8 @@ synchronously at two decision points:
      gate, it decides whether to terminate or keep each agent, and may
      additionally mark specific issues as infeasible.
 
-Subscription mode uses one tool-free, schema-constrained Claude Code CLI turn.
-Explicit Anthropic/DeepSeek API modes retain the Messages API transport;
-DeepSeek forces schema-backed tool results.
+Subscription mode uses one schema-constrained Claude Code CLI turn. Explicit
+API modes retain the Messages API transport; DeepSeek uses typed tool results.
 """
 
 import json
@@ -174,15 +173,14 @@ class StuckDecision:
 class Orchestrator:
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        if cfg.api_provider == "subscription":
-            self.client = None
-            self._subscription_auth_validated = False
-        else:
-            self.client = make_orchestrator_client(cfg)
-            self._subscription_auth_validated = True
+        self.client = (
+            None if cfg.api_provider == "subscription"
+            else make_orchestrator_client(cfg)
+        )
+        self._subscription_auth_validated = cfg.api_provider != "subscription"
 
     def validate_transport(self) -> None:
-        """Validate subscription auth before experimental state is created."""
+        """Validate subscription auth before the run creates state."""
         if self.cfg.api_provider != "subscription":
             return
         auth = validate_subscription_auth(self.cfg)
@@ -323,25 +321,18 @@ class Orchestrator:
                 provider=self.cfg.api_provider,
                 model=self.cfg.orchestrator_model,
                 call_type=call_type,
-                source="orchestrator_cli",
             )
         except Exception as exc:
             # Accounting must never change an assignment decision.
             print(f"[orchestrator] failed to record token usage: {exc}")
         return structured_input if structured_input is not None else text
 
-    def _call_subscription(
-        self,
-        user_msg: str,
-        call_type: str,
-    ) -> str | dict:
-        if not getattr(self, "_subscription_auth_validated", False):
+    def _call_subscription(self, user_msg: str, call_type: str) -> dict:
+        if not self._subscription_auth_validated:
             self.validate_transport()
         schema = (
-            _ASSIGNMENT_TOOL["input_schema"]
-            if call_type == "assignment"
-            else _STUCK_TOOL["input_schema"]
-            if call_type == "stuck_evaluation"
+            _ASSIGNMENT_TOOL["input_schema"] if call_type == "assignment"
+            else _STUCK_TOOL["input_schema"] if call_type == "stuck_evaluation"
             else {"type": "object"}
         )
         result = run_claude_once(
@@ -356,88 +347,70 @@ class Orchestrator:
             model=self.cfg.orchestrator_model,
             json_schema=schema,
             extra_args=[
-                "--safe-mode",
-                "--no-session-persistence",
+                "--safe-mode", "--no-session-persistence",
                 "--disable-slash-commands",
             ],
             env=agent_subprocess_environment(self.cfg),
         )
-        structured_input = result.structured_output
-        if not isinstance(structured_input, Mapping) and result.result_text:
+        structured = result.structured_output
+        if not isinstance(structured, Mapping) and result.result_text:
             try:
                 candidate = json.loads(result.result_text)
             except json.JSONDecodeError:
                 candidate = None
             if isinstance(candidate, Mapping):
-                structured_input = dict(candidate)
+                structured = dict(candidate)
 
-        raw_response = {
-            "returncode": result.returncode,
-            "events": result.events,
-            "stderr": result.stderr,
-        }
-        parsed_text = result.result_text
         try:
             append_orchestrator_raw_response(
-                self.cfg.run_results_path
-                / self.cfg.orchestrator_raw_responses_filename,
-                response=raw_response,
-                parsed_text=parsed_text,
-                structured_input=structured_input,
+                self.cfg.run_results_path / self.cfg.orchestrator_raw_responses_filename,
+                response={"returncode": result.returncode, "events": result.events,
+                          "stderr": result.stderr},
+                parsed_text=result.result_text,
+                structured_input=structured,
                 provider=self.cfg.api_provider,
                 model=self.cfg.orchestrator_model,
                 call_type=call_type,
                 source="orchestrator_cli",
             )
+            append_orchestrator_usage(
+                self.cfg.run_results_path / self.cfg.orchestrator_usage_filename,
+                usage=result.terminal.get("usage"),
+                provider=self.cfg.api_provider,
+                model=self.cfg.orchestrator_model,
+                call_type=call_type,
+                reported_cost_usd=result.terminal.get("total_cost_usd"),
+                turns_or_calls=result.terminal.get("num_turns", 1),
+                model_usage=result.terminal.get("modelUsage"),
+                source="orchestrator_cli",
+            )
         except Exception as exc:
-            print(f"[orchestrator] failed to record raw response: {exc}")
+            print(f"[orchestrator] failed to record subscription response: {exc}")
 
         terminal = result.terminal
-        try:
-            append_orchestrator_usage(
-                self.cfg.run_results_path
-                / self.cfg.orchestrator_usage_filename,
-                usage=terminal.get("usage"),
-                provider=self.cfg.api_provider,
-                model=self.cfg.orchestrator_model,
-                call_type=call_type,
-                reported_cost_usd=terminal.get("total_cost_usd"),
-                turns_or_calls=terminal.get("num_turns", 1),
-                model_usage=terminal.get("modelUsage"),
-                source="orchestrator_cli",
-            )
-        except Exception as exc:
-            print(f"[orchestrator] failed to record token usage: {exc}")
-
         if is_subscription_quota_error({
             "terminal": terminal,
             "stderr": result.stderr,
         }):
             raise SubscriptionQuotaExhausted(
-                "Claude Code subscription usage limit reached; resume this "
-                "run after the subscription window resets"
+                "Claude Code subscription usage limit reached; resume after "
+                "the subscription window resets"
             )
-        # Match the DeepSeek API path's tolerant tool-input semantics. Claude
-        # Code may reject a StructuredOutput envelope for an extra property
-        # and then hit the one-turn ceiling, even though the first typed
-        # decision is usable by our parser. In that exact case, accept the
-        # recovered tool input instead of failing the whole experiment.
         recovered_first_decision = (
-            isinstance(structured_input, Mapping)
+            isinstance(structured, Mapping)
             and not isinstance(terminal.get("structured_output"), Mapping)
             and terminal.get("subtype") == "error_max_turns"
             and terminal.get("stop_reason") == "tool_use"
         )
         if not recovered_first_decision and (
-            result.returncode != 0
-            or terminal.get("is_error") is True
-            or not isinstance(structured_input, Mapping)
+            result.returncode != 0 or terminal.get("is_error") is True
+            or not isinstance(structured, Mapping)
         ):
             raise RuntimeError(
                 "Claude Code subscription orchestrator failed or omitted "
                 f"structured output (exit {result.returncode})"
             )
-        return dict(structured_input)
+        return dict(structured)
 
     # -- parsing -------------------------------------------------------
 

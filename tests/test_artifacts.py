@@ -60,11 +60,8 @@ with tempfile.TemporaryDirectory() as td:
     s = RunState(run_id="20260729_101500", started_at=1.0,
                  baseline_commit="0123456789abcdef", baseline_penalty=500.0,
                  current_penalty=465.0, stagnation_counter=2, merges=2,
-                 optimization_core_fingerprint="core-fingerprint",
-                 provider_transitions=[{
-                     "from_provider": "subscription",
-                     "to_provider": "openrouter",
-                 }])
+                 optimization_core_fingerprint="transport-neutral",
+                 provider_transitions=[{"from_provider": "subscription", "to_provider": "openrouter"}])
     s.save(root / "run_state.json")
     check("state file written", (root / "run_state.json").exists())
     back = RunState.load(root / "run_state.json")
@@ -74,11 +71,11 @@ with tempfile.TemporaryDirectory() as td:
     check("stagnation survives round-trip", back.stagnation_counter == 2)
     check("merges survive round-trip", back.merges == 2)
     check("run_id survives round-trip", back.run_id == "20260729_101500")
-    check("core fingerprint survives round-trip",
-          back.optimization_core_fingerprint == "core-fingerprint")
-    check("provider transition survives round-trip",
-          back.provider_transitions[0]["to_provider"] == "openrouter")
     check("updated_at stamped", back.updated_at > 0)
+    check("transport-neutral fingerprint survives round-trip",
+          back.optimization_core_fingerprint == "transport-neutral")
+    check("provider transition provenance survives round-trip",
+          back.provider_transitions == [{"from_provider": "subscription", "to_provider": "openrouter"}])
     check("missing file returns None", RunState.load(root / "nope.json") is None)
     (root / "corrupt.json").write_text("{not json")
     check("corrupt file returns None", RunState.load(root / "corrupt.json") is None)
@@ -143,9 +140,12 @@ with tempfile.TemporaryDirectory() as td:
           "baseline_commit" in summary and "integration_branch" in summary,
           summary.get("integration_branch", ""))
     summary_cfg = summary.get("config", {})
-    check("subscription transport records no API credential variable",
-          summary_cfg.get("api_provider") == "subscription"
-          and summary_cfg.get("api_key_env") == "")
+    check("provider and credential-variable name are recorded",
+          summary_cfg.get("api_provider") == "anthropic"
+          and summary_cfg.get("api_key_env") == "ANTHROPIC_API_KEY")
+    check("nonsecret subscription provenance is recorded",
+          "subscription_type" in summary_cfg
+          and "claude_cli_version" in summary_cfg)
     check("API key value is never written to run_summary",
           "dummy-for-construction" not in json.dumps(summary))
     tokens = summary.get("tokens", {})

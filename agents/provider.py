@@ -1,9 +1,8 @@
-"""LLM transport, subscription authentication, and child isolation.
+"""LLM-provider transport configuration.
 
-The default transport uses Claude Code's Claude.ai OAuth credentials. Optional
-Anthropic, OpenRouter, and DeepSeek API transports use the Anthropic SDK/wire
-format.
-Secrets are never inserted into argv or reproduction artefacts.
+Anthropic and DeepSeek both use the Anthropic SDK/wire format here.
+Secrets are resolved from an environment-variable name at runtime and are
+never inserted into process argv or reproduction artefacts.
 """
 
 from __future__ import annotations
@@ -27,7 +26,9 @@ _API_ENVIRONMENT_KEYS = (
     "ANTHROPIC_DEFAULT_SONNET_MODEL",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL",
     "CLAUDE_CODE_SUBAGENT_MODEL",
+    "CLAUDE_CODE_EFFORT_LEVEL",
     "OPENROUTER_API_KEY",
+    "DEEPSEEK_API_KEY",
 )
 
 
@@ -71,14 +72,10 @@ def agent_subprocess_environment(
 ) -> dict[str, str] | None:
     """Return the child environment for the selected CLI provider.
 
-    Subscription mode removes API routing variables. Anthropic keeps normal
-    inheritance, while gateway variables are added only to a private copy so
-    the coordinator is not globally redirected.
+    Subscription removes API routing variables. API gateway variables are
+    added only to a private copy so the coordinator is never redirected.
     """
     if cfg.api_provider == "subscription":
-        # Claude Code OAuth/keychain credentials belong to the subscription.
-        # Remove every API/gateway routing variable from the child so an
-        # ambient Console key cannot silently change the billing surface.
         source = os.environ if environ is None else environ
         child = dict(source)
         for name in _API_ENVIRONMENT_KEYS:
@@ -96,7 +93,7 @@ def agent_subprocess_environment(
     child["ANTHROPIC_AUTH_TOKEN"] = key
     # Prevent an ambient Anthropic key from taking precedence over the
     # provider-specific auth token in Claude Code. OpenRouter explicitly
-    # requires an empty value (not merely an unset variable).
+    # requires an empty value rather than an unset variable.
     if cfg.api_provider == "openrouter":
         child["ANTHROPIC_API_KEY"] = ""
     else:
@@ -117,12 +114,7 @@ def validate_subscription_auth(
     cfg: Config,
     environ: Mapping[str, str] | None = None,
 ) -> dict:
-    """Fail closed unless Claude Code reports Claude.ai subscription auth.
-
-    ``--bare`` cannot read OAuth/keychain credentials. Subscription runs use
-    safe mode instead, and this preflight makes a missing or Console-backed
-    login fail before the coordinator creates any experimental state.
-    """
+    """Verify Claude Code has a Claude.ai subscription before a run starts."""
     if cfg.api_provider != "subscription":
         return {}
     completed = subprocess.run(

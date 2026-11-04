@@ -47,6 +47,15 @@ _PRICES = {
         cache_write_5m_usd_per_mtok=6.25,
         cache_write_1h_usd_per_mtok=10.0,
     ),
+    ("anthropic", "claude-opus-4-7"): ModelPrice(
+        provider="anthropic",
+        model="claude-opus-4-7",
+        input_usd_per_mtok=5.0,
+        cache_read_usd_per_mtok=0.5,
+        output_usd_per_mtok=25.0,
+        cache_write_5m_usd_per_mtok=6.25,
+        cache_write_1h_usd_per_mtok=10.0,
+    ),
     ("anthropic", "claude-opus-4-6"): ModelPrice(
         provider="anthropic",
         model="claude-opus-4-6",

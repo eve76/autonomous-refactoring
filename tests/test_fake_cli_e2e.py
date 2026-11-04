@@ -17,7 +17,6 @@ import tempfile
 from pathlib import Path
 
 EXP = Path(__file__).resolve().parent.parent
-WORKSPACE = EXP.parent.parent
 sys.path.insert(0, str(EXP))
 
 from agents.orchestrator import AssignmentDecision, StuckDecision  # noqa: E402
@@ -128,9 +127,14 @@ class DeterministicOrchestrator:
         ])
 
 
-def prepare_clone(source: Path, root: Path) -> tuple[Path, str]:
+def prepare_clone(source: Path | None, root: Path) -> tuple[Path, str]:
     repo = root / "FerretDB"
-    run(["git", "clone", "--quiet", "--no-hardlinks", str(source), str(repo)], root)
+    if source is not None:
+        run(["git", "clone", "--quiet", "--no-hardlinks", str(source), str(repo)], root)
+    else:
+        repo.mkdir()
+        run(["git", "init", "--quiet", "-b", "main"], repo)
+        (repo / "go.mod").write_text("module example.com/refactoring-fixture\n\ngo 1.25\n")
     run(["git", "config", "user.email", "fake-e2e@example.com"], repo)
     run(["git", "config", "user.name", "Fake CLI E2E"], repo)
 
@@ -140,7 +144,7 @@ def prepare_clone(source: Path, root: Path) -> tuple[Path, str]:
         (fixture / f"quality_{index}.go").write_text(bad_source(index))
     (fixture / "quality_test.go").write_text(TEST_SOURCE)
     run(["gofmt", "-w", str(fixture)], repo)
-    run(["git", "add", "e2e_fixture"], repo)
+    run(["git", "add", "e2e_fixture", "go.mod"], repo)
     run(["git", "commit", "-m", "add controlled multi-agent e2e fixture"], repo)
     baseline = run(["git", "rev-parse", "HEAD"], repo).stdout.strip()
     return repo, baseline
@@ -150,16 +154,15 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--repo", type=Path,
-        default=WORKSPACE / "ferret-dev" / "FerretDB",
-        help="Source FerretDB checkout; a temporary clone is used",
+        help="Optional source checkout; by default a temporary standalone Go repository is created",
     )
     parser.add_argument(
         "--provider", choices=SUPPORTED_API_PROVIDERS, default="anthropic",
         help="Exercise provider-specific CLI environment mapping",
     )
     args = parser.parse_args()
-    source = args.repo.expanduser().resolve()
-    if not (source / ".git").exists():
+    source = args.repo.expanduser().resolve() if args.repo is not None else None
+    if source is not None and not (source / ".git").exists():
         raise SystemExit(f"FerretDB git checkout not found: {source}")
     if shutil.which("go") is None:
         raise SystemExit("Go toolchain not found")
@@ -308,7 +311,7 @@ def main() -> int:
     if FAILURES:
         print(f"FAILURES ({len(FAILURES)}): " + "; ".join(FAILURES))
         return 1
-    print("FULL FERRETDB FAKE-CLI E2E PASSED")
+    print("STANDALONE FAKE-CLI E2E PASSED")
     return 0
 
 

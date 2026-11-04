@@ -9,6 +9,7 @@ refactoring, commit it, and invoke the real merge-gate CLI.
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -42,60 +43,26 @@ def emit(text: str, role: str = "unknown") -> None:
 
 def emit_structured(payload: dict) -> None:
     print(json.dumps({
-        "type": "result",
-        "result": json.dumps(payload, sort_keys=True),
-        "structured_output": payload,
-        "num_turns": 1,
+        "type": "result", "result": json.dumps(payload, sort_keys=True),
+        "structured_output": payload, "num_turns": 1,
         "total_cost_usd": 0.005,
         "usage": {"input_tokens": 300, "output_tokens": 30},
-        "modelUsage": {
-            "claude-opus-5": {
-                "inputTokens": 300,
-                "cacheCreationInputTokens": 0,
-                "cacheReadInputTokens": 0,
-                "outputTokens": 30,
-            },
-        },
+        "modelUsage": {"claude-opus-5": {
+            "inputTokens": 300, "cacheCreationInputTokens": 0,
+            "cacheReadInputTokens": 0, "outputTokens": 30,
+        }},
     }), flush=True)
 
 
 def emit_schema_rejected_structured(payload: dict) -> None:
-    """Mirror Claude Code rejecting a usable tool input at the schema edge."""
     tool_id = "toolu_fake_schema_rejection"
-    print(json.dumps({
-        "type": "assistant",
-        "message": {
-            "content": [{
-                "type": "tool_use",
-                "name": "StructuredOutput",
-                "id": tool_id,
-                "input": payload,
-            }],
-        },
-    }), flush=True)
-    print(json.dumps({
-        "type": "user",
-        "message": {
-            "content": [{
-                "type": "tool_result",
-                "tool_use_id": tool_id,
-                "is_error": True,
-                "content": (
-                    "Output does not match required schema: root: "
-                    "must NOT have additional properties"
-                ),
-            }],
-        },
-    }), flush=True)
-    print(json.dumps({
-        "type": "result",
-        "subtype": "error_max_turns",
-        "is_error": True,
-        "stop_reason": "tool_use",
-        "errors": ["Reached maximum number of turns (1)"],
-        "num_turns": 2,
-        "usage": {"input_tokens": 300, "output_tokens": 30},
-    }), flush=True)
+    print(json.dumps({"type": "assistant", "message": {"content": [{
+        "type": "tool_use", "name": "StructuredOutput", "id": tool_id,
+        "input": payload,
+    }]}}), flush=True)
+    print(json.dumps({"type": "result", "subtype": "error_max_turns",
+        "is_error": True, "stop_reason": "tool_use", "num_turns": 2,
+        "usage": {"input_tokens": 300, "output_tokens": 30}}), flush=True)
 
 
 def run(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess:
@@ -218,12 +185,11 @@ def programmer(task_prompt: str, cwd: Path) -> int:
 
 def main() -> int:
     if sys.argv[1:3] == ["auth", "status"]:
-        print(json.dumps({
-            "loggedIn": True,
-            "authMethod": "claude.ai",
-            "apiProvider": "firstParty",
-            "subscriptionType": "max",
-        }))
+        if os.environ.get("FAKE_CLAUDE_AUTH_INVALID") == "1":
+            print(json.dumps({"loggedIn": False, "authMethod": "api_key"}))
+            return 1
+        print(json.dumps({"loggedIn": True, "authMethod": "claude.ai",
+                          "apiProvider": "firstParty", "subscriptionType": "max"}))
         return 0
     if "--version" in sys.argv[1:]:
         print("2.1.209 (Claude Code fake)")
@@ -253,25 +219,18 @@ def main() -> int:
     if "deterministic decision component" in args.system_prompt:
         if "harmless extra field" in task_prompt:
             emit_schema_rejected_structured({
-                "programmer_assignments": [{
-                    "programmer_id": "PROG_3",
-                    "issue_ids": ["ISSUE-0016", "ISSUE-0026"],
-                }],
-                "analyst_assignments": [],
-                "reasoning": "fake tolerant subscription decision",
-                "issue_ids": "[\"ISSUE-0016\", \"ISSUE-0026\"]",
+                "programmer_assignments": [{"programmer_id": "PROG_3",
+                                               "issue_ids": ["ISSUE-0016", "ISSUE-0026"]}],
+                "analyst_assignments": [], "reasoning": "fake tolerant decision",
+                "extra": "schema-edge",
             })
             return 1
         if "STUCK PROGRAMMERS" in task_prompt:
-            emit_structured({
-                "terminate": [], "keep": [], "infeasible_issues": [],
-                "reasoning": "fake subscription orchestrator",
-            })
+            emit_structured({"terminate": [], "keep": [],
+                             "infeasible_issues": [], "reasoning": "fake"})
         else:
-            emit_structured({
-                "programmer_assignments": [], "analyst_assignments": [],
-                "reasoning": "fake subscription orchestrator",
-            })
+            emit_structured({"programmer_assignments": [], "analyst_assignments": [],
+                             "reasoning": "fake"})
         return 0
     emit("unsupported fake role", "unknown")
     return 2
