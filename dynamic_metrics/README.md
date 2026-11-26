@@ -15,7 +15,7 @@ existing Go integration benchmarks emit: `ns/op` and, with Go's native
 workload identity for `BenchmarkFind`, not a penalty metric. `allocs/op` is
 intentionally not part of the FerretDB metric model or comparison.
 
-FerretDB execution remains disabled by default. When dynamic mode is enabled,
+The FerretDB production profile defaults to dynamic-focus. When dynamic mode is enabled,
 the runner requires a stable external PostgreSQL service URL through the
 configured environment-variable name (default:
 `FERRETDB_BENCHMARK_POSTGRESQL_URL`). The URL value is expanded only at the

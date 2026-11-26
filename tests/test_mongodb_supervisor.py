@@ -31,6 +31,8 @@ with tempfile.TemporaryDirectory() as td:
     summary.write_text(json.dumps({"config": {
         "api_provider": "subscription",
         "dynamic_mode": "observe",
+        "num_analysts": 3,
+        "num_programmers": 3,
         "dynamic_repetitions": 9,
         "dynamic_max_cv": 0.2,
         "dynamic_tolerance": 0.03,
@@ -61,23 +63,26 @@ select_resume_models openrouter
 build_command openrouter resume
 printf '%s\\n' "${RUN_COMMAND[@]}"
 '''
-    completed = subprocess.run(["bash", "-c", command], text=True, capture_output=True)
     expected = [
         "python", "main.py", "--profile", "mongodb-query", "--provider", "openrouter",
-        "--run-id", "fixture", "--dynamic-mode", "observe", "--resume",
+        "--run-id", "fixture", "--dynamic-mode", "observe", "--resume", "--analysts", "3", "--programmers", "3",
         "--dynamic-repetitions", "9", "--dynamic-max-cv", "0.2",
-        "--dynamic-tolerance", "0.03", "--dynamic-weights", '{"mongodb_real_time":1}',
+        "--dynamic-tolerance", "0.03", "--dynamic-weights", '{"mongodb_real_time":1.0}',
         "--orchestrator-model", "anthropic/claude-opus-5",
         "--agent-model", "anthropic/claude-sonnet-4-5",
     ]
-    actual = completed.stdout.splitlines()
-    json_index = expected.index("--dynamic-weights") + 1
-    policy_matches = len(actual) == len(expected) and json.loads(actual[json_index]) == json.loads(expected[json_index])
-    if policy_matches:
-        actual[json_index] = expected[json_index]
-    check("resume reconstructs persisted dynamic policy and OpenRouter model slugs",
-          completed.returncode == 0 and policy_matches and actual == expected,
-          completed.stderr.strip())
+    payload = json.loads(summary.read_text(encoding="utf-8"))
+    for mode, repetitions, tolerance in (("observe", 9, 0.03), ("enforce", 7, 0.05), ("dynamic-focus", 7, 0)):
+        payload["config"].update(dynamic_mode=mode, dynamic_repetitions=repetitions,
+                                 dynamic_tolerance=tolerance)
+        summary.write_text(json.dumps(payload), encoding="utf-8")
+        for flag, value in (("--dynamic-mode", mode), ("--dynamic-repetitions", str(repetitions)),
+                            ("--dynamic-tolerance", str(tolerance))):
+            expected[expected.index(flag) + 1] = value
+        completed = subprocess.run(["bash", "-c", command], text=True, capture_output=True)
+        check(f"resume reconstructs {mode} policy and OpenRouter model slugs",
+              completed.returncode == 0 and completed.stdout.splitlines() == expected,
+              completed.stderr.strip())
 
     mismatch = setup.replace('dynamic_mode=""', 'dynamic_mode="off"').replace(
         "dynamic_mode_supplied=0", "dynamic_mode_supplied=1"

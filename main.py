@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from analysis.penalty import PENALTY_METRICS
-from config import Config, SUPPORTED_API_PROVIDERS
+from config import Config, DYNAMIC_MODES, SUPPORTED_API_PROVIDERS
 from production_profiles import (
     PROFILE_NAMES,
     get_production_profile,
@@ -117,8 +117,10 @@ def parse_args() -> Config:
         help="Check out the full repository in agent worktrees while measuring "
              "and refactoring only --subdir; use when native tests need other directories",
     )
-    p.add_argument("--analysts", type=int, default=3)
-    p.add_argument("--programmers", type=int, default=3)
+    p.add_argument("--analysts", type=int,
+                   help="Analyst count (default: 1 for off/enforce, 3 for observe, fixed at 3 for dynamic-focus)")
+    p.add_argument("--programmers", type=int,
+                   help="Programmer count (default: 1 for off/enforce, 3 for observe, fixed at 3 for dynamic-focus)")
     p.add_argument(
         "--orchestrator-backlog-top-k", type=int, default=24,
         help="Number of highest-impact TODO issues sent to the orchestrator",
@@ -221,15 +223,15 @@ def parse_args() -> Config:
         help='JSON per-metric thresholds, e.g. \'{"ccn":15,"nloc":30}\'',
     )
     p.add_argument(
-        "--dynamic-mode", choices=("off", "observe", "enforce"), default="off",
-        help="Optional benchmark gate: off preserves static-only validation; observe records; enforce rejects regressions.",
+        "--dynamic-mode", choices=DYNAMIC_MODES,
+        help="Benchmark policy (default: dynamic-focus for production profiles, off for custom repositories).",
     )
     p.add_argument("--dynamic-repetitions", type=int, default=7,
                    help="Native benchmark repetitions/count for dynamic measurements")
     p.add_argument("--dynamic-max-cv", type=float, default=0.10,
                    help="Diagnostic high-CV threshold for MongoDB real_time (never rejects)")
-    p.add_argument("--dynamic-tolerance", type=float, default=0.05,
-                   help="Relative regression tolerance before dynamic penalty begins")
+    p.add_argument("--dynamic-tolerance", type=float, default=None,
+                   help="Relative regression tolerance before dynamic penalty begins (default 0.05; dynamic-focus fixes 0)")
     p.add_argument("--dynamic-weights", default="",
                    help='JSON dynamic weights, e.g. {"ferretdb_ns_per_op":0.7,"ferretdb_bytes_per_op":0.3}')
     p.add_argument("--dynamic-ferretdb-url-env", default="FERRETDB_BENCHMARK_POSTGRESQL_URL",
@@ -248,6 +250,10 @@ def parse_args() -> Config:
                         "Off by default because it writes to the target remote.")
     p.add_argument("--resume", action="store_true",
                    help="Restore baseline/stagnation state from a previous run")
+    p.add_argument("--focus-resolve", action="append", default=[], metavar="ISSUE/R<r>/C<k>=VERDICT",
+                   help="dynamic-focus resume only: record your diagnosis of an uncertain "
+                        "dynamic failure; VERDICT is candidate (failed candidate) or "
+                        "infrastructure (re-evaluate). Repeatable.")
     args = p.parse_args()
 
     profile = get_production_profile(args.profile) if args.profile else None
@@ -378,6 +384,7 @@ def parse_args() -> Config:
         repo_allowed_untracked_paths=repo_allowed_untracked,
         run_id=args.run_id or time.strftime("%Y%m%d_%H%M%S"),
         resume=args.resume,
+        focus_resolutions=tuple(args.focus_resolve),
         baseline_ref=args.baseline_ref or profile_baseline_ref,
         push_run_branch=args.push_run_branch,
         dynamic_mode=args.dynamic_mode,
@@ -431,6 +438,21 @@ def parse_args() -> Config:
             d.strip() for d in args.exclude_dirs.split(",") if d.strip()
         )
 
+    if cfg.dynamic_mode == "dynamic-focus":
+        if args.min_merge_gain is not None:
+            raise SystemExit(
+                "--min-merge-gain is not used by dynamic-focus; its stagnation "
+                "counts fully processed issues without an accepted candidate"
+            )
+        try:
+            cfg.validate_focus_protocol()
+        except ValueError as exc:
+            raise SystemExit(f"--dynamic-mode dynamic-focus: {exc}") from exc
+    try:
+        cfg.validate_focus_resolutions()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
     return cfg
 
 
@@ -464,7 +486,11 @@ def main() -> None:
         cfg.subscription_type = auth["subscription_type"]
         cfg.claude_cli_version = auth["claude_cli_version"]
     prepare_ferretdb_test_environment(cfg)
-    coordinator = Coordinator(cfg)
+    if cfg.dynamic_mode == "dynamic-focus":
+        from coordination.dynamic_focus import FocusCoordinator
+        coordinator = FocusCoordinator(cfg)
+    else:
+        coordinator = Coordinator(cfg)
     coordinator.run()
 
 

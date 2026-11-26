@@ -10,6 +10,8 @@ verification tests. Historical experiment evidence and paper analysis scripts
 are distributed separately. Fresh LLM runs produce new trajectories; they do
 not replay the original accepted changes.
 
+Using another repository? [Porting guide](README_PORTING.md) · [中文接入指南](README_PORTING_ZH.md)
+
 ## Supported environment
 
 The verified platform is **Linux x86-64**, with **CPython 3.13**. Installation
@@ -82,7 +84,7 @@ python tests/test_fake_cli_e2e.py --provider deepseek
 python scripts/check_environment.py
 ```
 
-`run_all.py` runs 19 verification suites using temporary repositories, fixtures
+`run_all.py` runs 23 verification suites using temporary repositories, fixtures
 and stubbed provider/benchmark calls. The fake-CLI end-to-end test creates a
 temporary Go repository, dispatches three Analysts and three Programmers,
 executes real static analysis and Go builds/tests, checks accepted commits and
@@ -148,7 +150,7 @@ precedence. Unused entries may remain blank.
 
 | `--provider` | Credential | Default Orchestrator / agent model |
 | --- | --- | --- |
-| `anthropic` | `ANTHROPIC_API_KEY` | `claude-opus-4-7` / `claude-opus-4-7` |
+| `anthropic` | `ANTHROPIC_API_KEY` | `claude-opus-5` / `claude-opus-5` |
 | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-v4-pro` / `deepseek-v4-pro[1m]` |
 | `openrouter` | `OPENROUTER_API_KEY` | `anthropic/claude-opus-5` / `anthropic/claude-opus-5` |
 | `subscription` | Claude Code OAuth session | `claude-opus-5` / `claude-opus-5` |
@@ -189,6 +191,7 @@ Provider selection is independent of `--dynamic-mode`:
 
 | Mode | Behavior |
 | --- | --- |
+| `dynamic-focus` | Default for both production profiles. Each round evaluates up to three candidates for one performance issue. The eligible candidate with the lowest strictly improving score `0.1 × static penalty + dynamic score` wins. |
 | `off` | Static-quality acceptance with build/tests; no performance benchmark |
 | `observe` | Collect dynamic measurements while retaining static acceptance |
 | `enforce` | Require static acceptance and a comparable joint quality/performance score improvement |
@@ -219,7 +222,7 @@ python main.py --profile ferretdb --repo /path/to/FerretDB \
   --provider deepseek --dynamic-mode enforce --run-id ferret_dynamic_001
 ```
 
-The default dynamic policy uses seven repetitions and tolerance `0.05`.
+Dynamic-focus fixes seven repetitions and zero tolerance. Observe and enforce default to seven repetitions and tolerance `0.05`.
 Accepted commits advance the rolling benchmark baseline. Enforce mode requires
 `static_after + dynamic_penalty < static_before`; unavailable or incomparable
 measurements fail acceptance. This is a quality/performance trade-off rule,
@@ -232,7 +235,7 @@ not a guarantee that every performance metric improves. Policy options include
 Stop through the coordinator's normal interrupt handling, then confirm its
 processes have exited before starting another run. To continue a retained run,
 repeat the original repository, provider, models, dynamic policy and work root,
-use the same run ID and add `--resume`:
+use the same run ID and add `--resume`. For older static-only and combined runs that used three agents per role, also pass `--analysts 3 --programmers 3`. Supply the original model IDs if their defaults have changed.
 
 ```bash
 python main.py --profile mongodb-query --repo /path/to/mongo \
@@ -251,8 +254,7 @@ ceilings, not billed-cost ceilings. `--max-run-input-tokens` and
 In-flight work can finish after a ceiling, so these are not exact hard billing
 limits. Price estimates use the snapshot in `coordination/model_pricing.py`.
 
-The default population is three Analysts and three Programmers. Reduce it with
-`--analysts 1 --programmers 1` on a smaller machine. MongoDB serializes complete
+Static-only and combined runs default to one Analyst and one Programmer. Observe defaults to three of each. Set `--analysts` and `--programmers` to override either pool in these modes. Dynamic-focus fixes both counts at three. MongoDB serializes complete
 merge gates. The optional Linux quota supervisor is
 `scripts/run_mongodb_subscription_loop.sh`; use `--help` before use and export
 `MONGODB_REPO=/absolute/path/to/mongo` for a non-default checkout. It also

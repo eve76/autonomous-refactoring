@@ -178,6 +178,7 @@ def main():
         check("provider switch rejects changed core merge policy", False)
     openrouter_cfg.min_merge_gain -= 1
     legacy_cfg = Config(
+        orchestrator_model="claude-opus-4-7", agent_model="claude-opus-4-7",
         repo_root=Path("/tmp/repo"), target_subdir=".", work_root=Path("/tmp/work"),
         api_provider="anthropic", dynamic_mode="enforce",
         gate_timeout_sec=4 * 60 * 60,

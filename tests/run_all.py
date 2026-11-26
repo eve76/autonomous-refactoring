@@ -30,6 +30,10 @@ SUITES = [
     ("unified provider × static/dynamic mode matrix", "test_unified_mode_matrix.py"),
     ("coordinator dispatch and recovery lifecycle", "test_coordination_lifecycle.py"),
     ("FerretDB environment setup policy", "test_ferretdb_environment_bootstrap.py"),
+    ("dynamic-focus signed scoring and selection", "test_dynamic_focus_scoring.py"),
+    ("dynamic-focus CLI, protocol and resume identity", "test_dynamic_focus_config.py"),
+    ("dynamic-focus candidate evaluation and merge", "test_dynamic_focus_gate.py"),
+    ("dynamic-focus rounds, stagnation and recovery", "test_dynamic_focus_coordinator.py"),
     ("standalone source relocation", "test_standalone_package.py"),
 ]
 

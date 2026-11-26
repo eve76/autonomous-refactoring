@@ -252,6 +252,14 @@ class Orchestrator:
 
     # -- transport -----------------------------------------------------
 
+    def _tool_for_call(self, call_type: str) -> dict | None:
+        """Typed tool/schema for one decision point (None: free-form)."""
+        if call_type == "assignment":
+            return _ASSIGNMENT_TOOL
+        if call_type == "stuck_evaluation":
+            return _STUCK_TOOL
+        return None
+
     def _call(self, user_msg: str, call_type: str = "unknown") -> str | dict:
         if self.cfg.api_provider == "subscription":
             return self._call_subscription(user_msg, call_type)
@@ -266,11 +274,7 @@ class Orchestrator:
             # by reasoning tokens, and force a typed tool call instead of
             # relying on free-form text protocol compliance.
             kwargs["thinking"] = {"type": "disabled"}
-            tool = (
-                _ASSIGNMENT_TOOL
-                if call_type == "assignment"
-                else _STUCK_TOOL if call_type == "stuck_evaluation" else None
-            )
+            tool = self._tool_for_call(call_type)
             if tool is not None:
                 kwargs["tools"] = [tool]
                 kwargs["tool_choice"] = {
@@ -283,12 +287,8 @@ class Orchestrator:
         parts = []
         structured_input = None
         expected_tool = (
-            _ASSIGNMENT_TOOL["name"]
-            if call_type == "assignment"
-            else _STUCK_TOOL["name"]
-            if call_type == "stuck_evaluation"
-            else None
-        )
+            self._tool_for_call(call_type) or {}
+        ).get("name")
         for block in resp.content:
             if getattr(block, "type", None) == "text":
                 parts.append(block.text)
@@ -331,10 +331,8 @@ class Orchestrator:
         if not self._subscription_auth_validated:
             self.validate_transport()
         schema = (
-            _ASSIGNMENT_TOOL["input_schema"] if call_type == "assignment"
-            else _STUCK_TOOL["input_schema"] if call_type == "stuck_evaluation"
-            else {"type": "object"}
-        )
+            self._tool_for_call(call_type) or {}
+        ).get("input_schema", {"type": "object"})
         result = run_claude_once(
             cli_path=self.cfg.claude_cli,
             cwd=PROMPT_DIR.parent,

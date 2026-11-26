@@ -1,0 +1,34 @@
+You coordinate a performance-optimization experiment. Each round, three
+programmers implement three DIFFERENT optimization directions (C1, C2, C3)
+for ONE performance issue, starting from the same baseline commit. The best
+candidate by total score is merged; lower is better:
+
+    T = 0.1 * static_penalty + D
+    D = weighted mean over benchmark cases of 100 * (1 - 1/r),
+        r = candidate_mean / baseline_mean   (negative D = faster)
+
+A candidate is accepted only if it builds, passes tests, is benchmarkable
+and strictly lowers T. An issue gets at most three rounds.
+
+ROUND: {round_number}
+ISSUE: {fixed_issue}
+
+ASSIGNABLE ISSUES (JSON)
+{issues_json}
+
+BENCHMARK AND STATIC CONTEXT
+{context}
+
+PREVIOUS ROUNDS FOR THIS ISSUE (JSON)
+{feedback_json}
+
+TASK
+Return the issue_id (in rounds 2 and 3 it MUST be the given issue) and
+exactly three directions C1, C2, C3. Each direction needs:
+- mechanism: a short label for the optimization mechanism (for example
+  "avoid per-call allocation", "cache parsed result", "batch lookups").
+  The three mechanisms MUST be genuinely different, not rewordings.
+- description: concrete guidance on what to change and where.
+Use feedback from previous rounds: do not repeat designs that failed to
+build, failed tests, or did not improve the score. Never suggest changing
+tests, benchmark definitions, assertions, or input data.

@@ -106,6 +106,11 @@ _LEGACY_DYNAMIC_PRICING_SNAPSHOT = {
 
 
 class Coordinator:
+    # Session classes are attributes so a mode-specific subclass can inject
+    # its own sessions without duplicating worktree initialisation.
+    programmer_session_cls = ProgrammerSession
+    analyst_session_cls = AnalystSession
+
     def __init__(self, cfg: Config, orchestrator=None):
         self.cfg = cfg
         self.queue = mq.make_queue()
@@ -319,7 +324,7 @@ class Coordinator:
                 base_ref=self.cfg.integration_branch,
             )
             self.programmer_worktrees[pid] = wt
-            self.programmer_sessions[pid] = ProgrammerSession(
+            self.programmer_sessions[pid] = self.programmer_session_cls(
                 programmer_id=pid,
                 worktree=wt,
                 cfg=self.cfg,
@@ -337,7 +342,7 @@ class Coordinator:
                 detached=True,
             )
             self.analyst_worktrees[aid] = wt
-            self.analyst_sessions[aid] = AnalystSession(
+            self.analyst_sessions[aid] = self.analyst_session_cls(
                 analyst_id=aid,
                 cfg=self.cfg,
                 queue=self.queue,
@@ -346,13 +351,7 @@ class Coordinator:
 
         self.backlog.load_or_init()
         if restored is not None:
-            recovered = self.backlog.recover_in_progress()
-            if recovered:
-                self.backlog.persist()
-                print(
-                    f"[coordinator] returned {recovered} crash-interrupted "
-                    "issue(s) to TODO"
-                )
+            self._recover_backlog_after_resume()
 
         measured, breakdown, stats = self._measure()
         self.metric_breakdown = format_breakdown(breakdown)
@@ -435,6 +434,15 @@ class Coordinator:
         self.programmer_pool = ThreadPoolExecutor(max_workers=self.cfg.num_programmers)
         self.analyst_pool = ThreadPoolExecutor(max_workers=self.cfg.num_analysts)
 
+    def _recover_backlog_after_resume(self) -> None:
+        recovered = self.backlog.recover_in_progress()
+        if recovered:
+            self.backlog.persist()
+            print(
+                f"[coordinator] returned {recovered} crash-interrupted "
+                "issue(s) to TODO"
+            )
+
     def _initialize_dynamic_baseline(self) -> None:
         """Collect the run's first rolling dynamic baseline before dispatch."""
         if self.cfg.dynamic_mode == "off":
@@ -465,7 +473,7 @@ class Coordinator:
         )
         if not result.available:
             message = f"dynamic baseline unavailable: {result.reason}"
-            if self.cfg.dynamic_mode == "enforce":
+            if self.cfg.dynamic_mode in ("enforce", "dynamic-focus"):
                 raise RuntimeError(message)
             print(f"[coordinator] warning: {message}")
             return
@@ -776,6 +784,9 @@ class Coordinator:
         })
         return counts
 
+    def _extend_summary(self, summary: dict) -> None:
+        """Mode-specific summary hook; legacy modes add nothing."""
+
     def _write_summary(self) -> None:
         snapshot = self.backlog.snapshot()
         counts = {TODO: 0, IN_PROGRESS: 0, DONE: 0, SKIPPED: 0}
@@ -1048,6 +1059,7 @@ class Coordinator:
                 "push_run_branch": self.cfg.push_run_branch,
             },
         }
+        self._extend_summary(summary)
         path = self.cfg.run_results_path / self.cfg.run_summary_filename
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(summary, indent=2))

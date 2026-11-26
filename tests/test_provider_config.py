@@ -49,8 +49,8 @@ with tempfile.TemporaryDirectory() as td:
     check("Anthropic remains the default provider",
           anthropic_cfg.api_provider == "anthropic")
     check("Anthropic keeps the Opus defaults",
-          anthropic_cfg.orchestrator_model == "claude-opus-4-7"
-          and anthropic_cfg.agent_model == "claude-opus-4-7")
+          anthropic_cfg.orchestrator_model == "claude-opus-5"
+          and anthropic_cfg.agent_model == "claude-opus-5")
     check("Anthropic uses its standard key variable",
           anthropic_cfg.effective_api_key_env == "ANTHROPIC_API_KEY")
 
@@ -397,10 +397,10 @@ with tempfile.TemporaryDirectory() as td:
             "--test-cmd", "echo test",
         ]
         parsed = parse_args()
-        check("CLI keeps Anthropic and Opus 4.7 defaults",
+        check("CLI keeps Anthropic and Opus 5 defaults",
               parsed.api_provider == "anthropic"
-              and parsed.orchestrator_model == "claude-opus-4-7"
-              and parsed.agent_model == "claude-opus-4-7")
+              and parsed.orchestrator_model == "claude-opus-5"
+              and parsed.agent_model == "claude-opus-5")
 
         sys.argv = [
             "main.py", "--repo", str(root / "repo"),

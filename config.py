@@ -20,6 +20,21 @@ OPENROUTER_OPUS_MODEL = "anthropic/claude-opus-5"
 # benchmark is enabled; otherwise a gate can be killed between valid phases.
 GATE_STATIC_ANALYSIS_MARGIN_SEC = 5 * 60
 
+# Fixed protocol of the additional dynamic-focus experiment.  These values are
+# experiment constants, not tuning knobs; main.py rejects conflicting flags.
+DYNAMIC_MODES = ("off", "observe", "enforce", "dynamic-focus")
+FOCUS_MODE = "dynamic-focus"
+FOCUS_STATIC_WEIGHT = 0.1
+FOCUS_DYNAMIC_WEIGHT = 1.0
+FOCUS_ANALYSTS = 3
+FOCUS_PROGRAMMERS = 3
+FOCUS_ROUNDS_PER_ISSUE = 3
+FOCUS_CANDIDATES_PER_ROUND = 3
+FOCUS_REPETITIONS = 7
+FOCUS_TOLERANCE = 0.0
+FOCUS_STAGNATION_LIMIT = 3
+FOCUS_PROFILES = ("ferretdb", "mongodb-query")
+
 
 @dataclass
 class Config:
@@ -32,8 +47,8 @@ class Config:
     # measured/refactored subtree. Measurement remains scoped to target_subdir.
     sparse_worktrees: bool = True
 
-    num_analysts: int = 3
-    num_programmers: int = 3
+    num_analysts: int | None = None
+    num_programmers: int | None = None
     # Token-saving views. These affect only how much context the LLM sees;
     # the complete backlog and static-analysis results remain local.
     orchestrator_backlog_top_k: int = 24
@@ -127,11 +142,11 @@ class Config:
     # validation.  "off" preserves the historical static-only gate;
     # "observe" writes a comparison but never changes acceptance; "enforce"
     # rejects unavailable comparisons and regressions after build/test pass.
-    dynamic_mode: str = "off"
+    dynamic_mode: str | None = None
     dynamic_repetitions: int = 7
     # Diagnostic threshold only. High CV is recorded but never rejects a gate.
     dynamic_max_cv: float = 0.10
-    dynamic_tolerance: float = 0.05
+    dynamic_tolerance: float | None = None
     # These weights apply only to the profile's approved metrics.  MongoDB
     # consumes real_time; FerretDB consumes ns/op and B/op.  The URL is never
     # a Config value: only its environment-variable name is serialised.
@@ -211,6 +226,10 @@ class Config:
     state_filename: str = "run_state.json"
     # Resume from an existing state file instead of starting fresh.
     resume: bool = False
+    # dynamic-focus only: operator diagnoses of uncertain dynamic failures,
+    # "ISSUE-0001/R2/C1=candidate|infrastructure", applied on resume.  An
+    # operator action, not part of the protocol or the resume fingerprint.
+    focus_resolutions: tuple = ()
     # Overridden by main.py with a wall-clock stamp; kept here so every
     # component can derive the same results directory.
     run_id: str = ""
@@ -276,6 +295,15 @@ class Config:
     gate_config_filename: str = ".gate_config.json"
 
     def __post_init__(self) -> None:
+        if self.dynamic_mode is None:
+            self.dynamic_mode = FOCUS_MODE if self.production_profile in FOCUS_PROFILES else "off"
+        default_pool_size = 1 if self.dynamic_mode in ("off", "enforce") else 3
+        if self.num_analysts is None:
+            self.num_analysts = default_pool_size
+        if self.num_programmers is None:
+            self.num_programmers = default_pool_size
+        if self.dynamic_tolerance is None:
+            self.dynamic_tolerance = FOCUS_TOLERANCE if self.dynamic_mode == FOCUS_MODE else 0.05
         self.api_provider = self.api_provider.strip().lower()
         if self.api_provider not in SUPPORTED_API_PROVIDERS:
             raise ValueError(
@@ -316,8 +344,11 @@ class Config:
             raise ValueError("max_issue_dispatches must be positive")
         if self.build_timeout_sec <= 0 or self.test_timeout_sec <= 0:
             raise ValueError("build/test timeouts must be positive")
-        if self.dynamic_mode not in ("off", "observe", "enforce"):
-            raise ValueError("dynamic_mode must be 'off', 'observe', or 'enforce'")
+        if self.dynamic_mode not in DYNAMIC_MODES:
+            raise ValueError(
+                "dynamic_mode must be 'off', 'observe', 'enforce', or "
+                "'dynamic-focus'"
+            )
         if self.dynamic_repetitions <= 0:
             raise ValueError("dynamic_repetitions must be positive")
         if not math.isfinite(self.dynamic_max_cv) or self.dynamic_max_cv < 0:
@@ -358,8 +389,7 @@ class Config:
             elif self.api_provider == "subscription":
                 self.orchestrator_model = "claude-opus-5"
             else:
-                # Preserve the existing dynamic experiment default.
-                self.orchestrator_model = "claude-opus-4-7"
+                self.orchestrator_model = "claude-opus-5"
         if not self.agent_model:
             if self.api_provider == "deepseek":
                 self.agent_model = "deepseek-v4-pro[1m]"
@@ -368,8 +398,7 @@ class Config:
             elif self.api_provider == "subscription":
                 self.agent_model = "claude-opus-5"
             else:
-                # Preserve the existing dynamic experiment default.
-                self.agent_model = "claude-opus-4-7"
+                self.agent_model = "claude-opus-5"
         if self.max_run_cost_usd or self.max_run_cost_cny:
             require_model_price(self.api_provider, self.orchestrator_model)
             require_model_price(self.api_provider, self.agent_model)
@@ -409,11 +438,60 @@ class Config:
                     f"dynamic weight for {metric!r} must be a finite non-negative number"
                 )
 
+    def focus_protocol(self) -> dict:
+        """Effective fixed protocol recorded by dynamic-focus runs."""
+        return {
+            "static_weight": FOCUS_STATIC_WEIGHT,
+            "dynamic_weight": FOCUS_DYNAMIC_WEIGHT,
+            "analysts": FOCUS_ANALYSTS,
+            "programmers": FOCUS_PROGRAMMERS,
+            "rounds_per_issue": FOCUS_ROUNDS_PER_ISSUE,
+            "candidates_per_round": FOCUS_CANDIDATES_PER_ROUND,
+            "repetitions": FOCUS_REPETITIONS,
+            "tolerance": FOCUS_TOLERANCE,
+            "stagnation_limit": FOCUS_STAGNATION_LIMIT,
+            "profile": self.production_profile,
+            "dynamic_weights": dict(self.dynamic_weights),
+        }
+
+    def validate_focus_protocol(self) -> None:
+        """Reject a dynamic-focus configuration that differs from the protocol."""
+        if self.dynamic_mode != FOCUS_MODE:
+            return
+        if self.production_profile not in FOCUS_PROFILES:
+            raise ValueError(
+                "dynamic-focus requires --profile ferretdb or mongodb-query"
+            )
+        for label, actual, expected in (
+            ("analysts", self.num_analysts, FOCUS_ANALYSTS),
+            ("programmers", self.num_programmers, FOCUS_PROGRAMMERS),
+            ("dynamic_repetitions", self.dynamic_repetitions, FOCUS_REPETITIONS),
+            ("stagnation_limit", self.stagnation_limit, FOCUS_STAGNATION_LIMIT),
+        ):
+            if actual != expected:
+                raise ValueError(
+                    f"dynamic-focus fixes {label}={expected} (got {actual})"
+                )
+        if float(self.dynamic_tolerance) != FOCUS_TOLERANCE:
+            raise ValueError("dynamic-focus fixes dynamic_tolerance=0")
+
+    def validate_focus_resolutions(self) -> None:
+        if not self.focus_resolutions:
+            return
+        if self.dynamic_mode != FOCUS_MODE or not self.resume:
+            raise ValueError("--focus-resolve requires --dynamic-mode dynamic-focus --resume")
+        for raw in self.focus_resolutions:
+            parse_focus_resolution(raw)
+
     def validate_for_run(self) -> None:
         """Reject unsafe/no-op validation before creating run state."""
         # CLI overrides and programmatic callers can mutate a Config after
         # dataclass construction, so repeat the dynamic policy/deadline
         # checks at the point where a real run is authorised.
+        if self.dynamic_mode is None:
+            self.dynamic_mode = FOCUS_MODE if self.production_profile in FOCUS_PROFILES else "off"
+        if self.dynamic_tolerance is None:
+            self.dynamic_tolerance = FOCUS_TOLERANCE if self.dynamic_mode == FOCUS_MODE else 0.05
         self.api_provider = self.api_provider.strip().lower()
         if self.api_provider not in SUPPORTED_API_PROVIDERS:
             raise ValueError(
@@ -442,6 +520,7 @@ class Config:
             require_model_price(self.api_provider, self.orchestrator_model)
             require_model_price(self.api_provider, self.agent_model)
         self.validate_dynamic_policy()
+        self.validate_focus_protocol()
         if self.dynamic_mode != "off":
             required_gate_timeout = (
                 self.build_timeout_sec
@@ -615,3 +694,22 @@ class Config:
     def integration_branch(self) -> str:
         """Branch the merge gate fast-forwards into for this run."""
         return f"{self.run_branch_prefix}/{self.run_id}" if self.run_id else self.main_branch
+
+
+FOCUS_RESOLUTIONS = ("candidate", "infrastructure")
+
+
+def parse_focus_resolution(raw: str) -> tuple[tuple[str, int, str], str]:
+    """Parse ``ISSUE-0001/R2/C1=candidate|infrastructure``."""
+    try:
+        target, verdict = raw.split("=", 1)
+        issue_id, round_part, cid = target.strip().split("/")
+        round_number = int(round_part.strip().upper().removeprefix("R"))
+    except ValueError:
+        raise ValueError(f"invalid --focus-resolve value {raw!r}") from None
+    cid, verdict = cid.strip().upper(), verdict.strip().lower()
+    candidates = tuple(f"C{k}" for k in range(1, FOCUS_CANDIDATES_PER_ROUND + 1))
+    if (not issue_id.strip() or cid not in candidates or verdict not in FOCUS_RESOLUTIONS
+            or not 1 <= round_number <= FOCUS_ROUNDS_PER_ISSUE):
+        raise ValueError(f"invalid --focus-resolve value {raw!r}")
+    return (issue_id.strip(), round_number, cid), verdict

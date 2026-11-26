@@ -88,7 +88,7 @@ def main() -> None:
         ("subscription", "enforce", "claude-opus-5", 1),
         ("openrouter", "off", "anthropic/claude-opus-5", 0),
         ("openrouter", "enforce", "anthropic/claude-opus-5", 1),
-        ("anthropic", "observe", "claude-opus-4-7", 1),
+        ("anthropic", "observe", "claude-opus-5", 1),
         ("deepseek", "enforce", "deepseek-v4-pro", 1),
     )
     with tempfile.TemporaryDirectory() as temporary:

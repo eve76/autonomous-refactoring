@@ -47,7 +47,7 @@ Usage: run_mongodb_subscription_loop.sh [options]
                               Resume an audited stagnation correction at count 1
   --resume-wall-timeout         Resume a stopped run recorded as wall_timeout
   --resume-oom                  Resume a hard OOM kill with no recorded stop reason
-  --dynamic-mode MODE         off, observe, or enforce (default: enforce)
+  --dynamic-mode MODE         off, observe, enforce, or dynamic-focus (default: dynamic-focus)
   --dynamic-repetitions N     Override benchmark repetitions
   --dynamic-max-cv N          Override diagnostic coefficient-of-variation limit
   --dynamic-tolerance N       Override allowed dynamic regression tolerance
@@ -82,7 +82,7 @@ while (($#)); do
     esac
 done
 
-[[ -z "$dynamic_mode" || "$dynamic_mode" =~ ^(off|observe|enforce)$ ]] || die "dynamic mode must be off, observe, or enforce"
+[[ -z "$dynamic_mode" || "$dynamic_mode" =~ ^(off|observe|enforce|dynamic-focus)$ ]] || die "dynamic mode must be off, observe, enforce, or dynamic-focus"
 for number in "$MONITOR_INTERVAL_SEC" "$QUOTA_WAIT_SEC" "$MIN_AVAILABLE_MEM_KB" "$MIN_FREE_DISK_KB"; do
     [[ "$number" =~ ^[1-9][0-9]*$ ]] || die "invalid positive integer setting: $number"
 done
@@ -93,7 +93,7 @@ done
 [[ -z "$dynamic_max_cv" || "$dynamic_max_cv" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "dynamic max CV must be non-negative"
 [[ -z "$dynamic_tolerance" || "$dynamic_tolerance" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "dynamic tolerance must be non-negative"
 
-if [[ -z "$run_id" ]]; then run_id="mongodb_query_${dynamic_mode:-enforce}_opus5_$(date +%Y%m%d_%H%M%S)_auto"; fi
+if [[ -z "$run_id" ]]; then run_id="mongodb_query_${dynamic_mode:-dynamic-focus}_opus5_$(date +%Y%m%d_%H%M%S)_auto"; fi
 [[ "$run_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "unsafe run ID"
 mkdir -p "$RUN_ROOT" "$RESULTS_ROOT" "$WORKTREES_ROOT"
 exec 9>"${RUN_ROOT}/supervisor.lock"
@@ -199,7 +199,7 @@ openrouter_equivalent_model() {
 }
 load_resume_settings() {
     [[ -s "$SUMMARY_FILE" ]] || die "resume summary is missing: $SUMMARY_FILE"
-    jq -e '.config | (.api_provider == "subscription") and ((.dynamic_mode == "off") or (.dynamic_mode == "observe") or (.dynamic_mode == "enforce")) and (.dynamic_repetitions | type == "number") and (.dynamic_max_cv | type == "number") and (.dynamic_tolerance | type == "number") and (.dynamic_weights | type == "object") and (.orchestrator_model | type == "string" and length > 0) and (.agent_model | type == "string" and length > 0)' "$SUMMARY_FILE" >/dev/null \
+    jq -e '.config | (.api_provider == "subscription") and ((.dynamic_mode == "off") or (.dynamic_mode == "observe") or (.dynamic_mode == "enforce") or (.dynamic_mode == "dynamic-focus")) and (.dynamic_repetitions | type == "number") and (.dynamic_max_cv | type == "number") and (.dynamic_tolerance | type == "number") and (.dynamic_weights | type == "object") and (.orchestrator_model | type == "string" and length > 0) and (.agent_model | type == "string" and length > 0)' "$SUMMARY_FILE" >/dev/null \
         || die "resume summary lacks a safe subscription configuration"
     local persisted_mode persisted_repetitions persisted_max_cv persisted_tolerance persisted_weights
     persisted_mode="$(jq -er '.config.dynamic_mode' "$SUMMARY_FILE")"
@@ -224,6 +224,8 @@ load_resume_settings() {
     dynamic_weights="$persisted_weights"
     orchestrator_model="$(jq -er '.config.orchestrator_model' "$SUMMARY_FILE")"
     agent_model="$(jq -er '.config.agent_model' "$SUMMARY_FILE")"
+    num_analysts="$(jq -er '.config.num_analysts' "$SUMMARY_FILE")"
+    num_programmers="$(jq -er '.config.num_programmers' "$SUMMARY_FILE")"
 }
 select_resume_models() {
     local provider="$1"
@@ -243,14 +245,16 @@ trap terminate_child TERM INT HUP
 build_command() {
     local provider="$1" mode="$2"
     RUN_COMMAND=(python main.py --profile mongodb-query --provider "$provider" --run-id "$run_id" --dynamic-mode "$dynamic_mode")
-    [[ "$mode" == resume ]] && RUN_COMMAND+=(--resume)
+    if [[ "$mode" == resume ]]; then
+        RUN_COMMAND+=(--resume --analysts "$num_analysts" --programmers "$num_programmers")
+    fi
     [[ -n "$dynamic_repetitions" ]] && RUN_COMMAND+=(--dynamic-repetitions "$dynamic_repetitions")
     [[ -n "$dynamic_max_cv" ]] && RUN_COMMAND+=(--dynamic-max-cv "$dynamic_max_cv")
     [[ -n "$dynamic_tolerance" ]] && RUN_COMMAND+=(--dynamic-tolerance "$dynamic_tolerance")
     [[ -n "$dynamic_weights" ]] && RUN_COMMAND+=(--dynamic-weights "$dynamic_weights")
     [[ -n "$orchestrator_model" ]] && RUN_COMMAND+=(--orchestrator-model "$orchestrator_model")
     [[ -n "$agent_model" ]] && RUN_COMMAND+=(--agent-model "$agent_model")
-    [[ -z "${MONGODB_REPO:-}" ]] || RUN_COMMAND+=(--repo "$MONGODB_REPO")
+    return 0
 }
 print_command() {
     local item
@@ -277,7 +281,7 @@ if ((resume_existing)); then
     select_resume_models "$RESUME_PROVIDER"
     check_resume "$RESUME_PROVIDER"
 else
-    dynamic_mode="${dynamic_mode:-enforce}"
+    dynamic_mode="${dynamic_mode:-dynamic-focus}"
     check_subscription; check_resources; check_fresh
 fi
 current_provider=subscription; mode=fresh

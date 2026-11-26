@@ -189,6 +189,8 @@ def main() -> int:
         cfg = Config(
             repo_root=repo,
             target_subdir="e2e_fixture",
+            num_analysts=3,
+            num_programmers=3,
             work_root=work,
             run_id="ferretdb_fake_cli_e2e",
             baseline_ref=baseline,
